@@ -1,4 +1,4 @@
-"""Synthetic camera decision tests and a freestanding EE object check."""
+"""Synthetic menu camera and display handoff tests, including EE linkage."""
 
 import os
 from pathlib import Path
@@ -11,10 +11,20 @@ import pytest
 from local_config import ee_tool
 
 SOURCE = Path(__file__).resolve().parents[1] / "render_state" / "menu_camera"
+DECISION = SOURCE / "menu_camera_decision.c"
+HANDOFF = SOURCE / "handoff" / "frame_handoff.c"
 
 
+@pytest.mark.parametrize(
+    "sources",
+    [
+        (DECISION, SOURCE / "test_menu_camera_decision.c"),
+        (DECISION, HANDOFF, HANDOFF.with_name("test_handoff.c")),
+    ],
+    ids=["decision", "handoff"],
+)
 @pytest.mark.parametrize("sanitize", [False, True], ids=["optimized", "sanitized"])
-def test_menu_camera_host(tmp_path, sanitize):
+def test_menu_camera_host(tmp_path, sanitize, sources):
     compiler = shutil.which("cc")
     if not compiler:
         pytest.skip("host C compiler unavailable")
@@ -31,8 +41,7 @@ def test_menu_camera_host(tmp_path, sanitize):
     executable = tmp_path / "test-menu-camera"
     subprocess.run(
         [compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", *flags,
-         str(SOURCE / "menu_camera_decision.c"),
-         str(SOURCE / "test_menu_camera_decision.c"), "-o", str(executable)],
+         "-I", str(SOURCE), *map(str, sources), "-o", str(executable)],
         check=True,
     )
     subprocess.run([str(executable)], check=True, env=env)
@@ -43,14 +52,25 @@ def test_menu_camera_freestanding_ee(tmp_path):
     if not compiler:
         pytest.skip("optional EE compiler unavailable")
 
-    obj = tmp_path / "menu_camera_decision.o"
+    objects = []
+    for source in (DECISION, HANDOFF):
+        obj = tmp_path / (source.stem + ".o")
+        subprocess.run(
+            [compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+             "-mabi=eabi", "-mlong32", "-mgp64", "-march=r5900", "-G0",
+             "-mno-abicalls", "-fno-pic", "-ffreestanding", "-fno-builtin",
+             "-I", str(SOURCE), "-c", str(source), "-o", str(obj)],
+            check=True,
+        )
+        objects.append(str(obj))
+
+    combined = tmp_path / "menu_camera_handoff.o"
+    linker = subprocess.check_output([compiler, "-print-prog-name=ld"], text=True).strip()
     subprocess.run(
-        [compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
-         "-mabi=eabi", "-mlong32", "-mgp64", "-march=r5900", "-G0",
-         "-mno-abicalls", "-fno-pic", "-ffreestanding", "-fno-builtin",
-         "-c", str(SOURCE / "menu_camera_decision.c"), "-o", str(obj)],
+        [linker, "-m", "elf32lr5900", "-r", *objects, "-o", str(combined)],
         check=True,
     )
     nm = subprocess.check_output([compiler, "-print-prog-name=nm"], text=True).strip()
-    undefined = subprocess.check_output([nm, "-u", str(obj)], text=True)
-    assert not undefined.strip(), undefined
+    for obj in (objects[0], str(combined)):
+        undefined = subprocess.check_output([nm, "-u", obj], text=True)
+        assert not undefined.strip(), undefined
