@@ -22,6 +22,13 @@ and again after restoring. The component has no runtime wiring.
   identity when continuity cannot be established.
 - Use the action from a successful `mcd_consume_render` as permission to draw.
   The fullscreen fallback from `mcd_query_effective_mode` is not permission to
-  draw. For the same frame and current incarnation, use that single effective
-  mode for presentation, both HUDs, and effects. Record skips and faults so a
-  later caller cannot reuse an obsolete approval.
+  draw. Use the effective mode for presentation, HUDs, and effects of the
+  current build only once that frame's decision is available. The initial HUD
+  runs before the decision and cannot infer its mode from the previous frame.
+  Record skips and faults so a later caller cannot reuse an obsolete approval.
+  The ordinary display copy presents submitted frame N after the CPU builds
+  frame N+1 but before N+1 is submitted. Copy requires frame N's own verified
+  layout and binding, and proof that its source remains valid. The new
+  decision, current player visibility, and fullscreen fallback cannot
+  establish that, and this API grants no permission to copy. The submission
+  handoff is outside this component.
