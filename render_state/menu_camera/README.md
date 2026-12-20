@@ -23,12 +23,14 @@ and again after restoring. The component has no runtime wiring.
 - Use the action from a successful `mcd_consume_render` as permission to draw.
   The fullscreen fallback from `mcd_query_effective_mode` is not permission to
   draw. Use the effective mode for presentation, HUDs, and effects of the
-  current build only once that frame's decision is available. The initial HUD
-  runs before the decision and cannot infer its mode from the previous frame.
+  current build only once that frame's decision is available. Keep the earlier
+  selection helper at its existing cadence, independent of the scene decision.
   Record skips and faults so a later caller cannot reuse an obsolete approval.
   The ordinary display copy presents submitted frame N after the CPU builds
   frame N+1 but before N+1 is submitted. Copy requires frame N's own verified
   layout and binding, and proof that its source remains valid. The new
   decision, current player visibility, and fullscreen fallback cannot
-  establish that, and this API grants no permission to copy. The submission
-  handoff is outside this component.
+  establish that, and this API grants no permission to copy. The
+  [submitted-frame handoff](handoff/README.md) and
+  [late per-view health and grip draw](late_hud/README.md) are separate
+  components.
