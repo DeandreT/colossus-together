@@ -135,6 +135,8 @@ static uint32_t plan_tag(void)
     return tag;
 }
 
+static void position(uint32_t a, float x, float z);
+
 static uint32_t batch(const sp_batch_args *args)
 {
     uint32_t i, layer;
@@ -182,6 +184,11 @@ static uint32_t batch(const sp_batch_args *args)
         }
     }
     if (action == 3) { action = 0; return 0; }
+    if (action == 7) {
+        action = 0;
+        /* Simulate P2 moving across a rounding boundary during suspension. */
+        position(P2 + 0xa0, 45.75f, 30.25f);
+    }
     return 1;
 }
 
@@ -286,6 +293,52 @@ static void union_and_explicit(void)
     sp_submit(&p, &a);
     assert(p.fault == SP_OK && p.submitted && submitted_cells == 36);
     count = batch_calls; sp_fallback(&p); sp_submit(&p, &a); assert(batch_calls == count);
+}
+
+static void submit_iteration(int fallback)
+{
+    const sp_batch_args args = {COORDS, 1, 30, 30, 1, 1, 30, 30, 30, 30};
+    put(COORDS, 30); put(COORDS + 4, 30);
+    sp_begin(&p);
+    if (fallback) sp_fallback(&p);
+    else sp_submit(&p, &args);
+    assert(batch_calls && p.submitted && p.fault == SP_OK);
+}
+
+static void post_batch_keep(int fallback)
+{
+    uint32_t layer, active;
+    setup(); position(P2 + 0xa0, 45.25f, 30.25f);
+    action = 7;
+    submit_iteration(fallback);
+    sp_refresh_keep(&p);
+    for (layer = 0; layer < 2; ++layer) {
+        record(42, 30, layer); assert(sp_keep_record(&p, RECORD)); /* pre-batch */
+        record(48, 30, layer); assert(sp_keep_record(&p, RECORD)); /* refreshed */
+        record(50, 30, layer); assert(!sp_keep_record(&p, RECORD)); /* neither */
+    }
+    sp_begin(&p);
+    sp_refresh_keep(&p);
+    for (layer = 0; layer < 2; ++layer) {
+        record(42, 30, layer); assert(!sp_keep_record(&p, RECORD));
+        record(48, 30, layer); assert(sp_keep_record(&p, RECORD));
+    }
+    assert(p.fault == SP_OK);
+
+    for (active = 0; active < 2; ++active) {
+        setup();
+        refs[1].active = active;
+        submit_iteration(fallback);
+        for (layer = 0; layer < 2; ++layer) {
+            record(50, 30, layer);
+            assert(sp_keep_record(&p, RECORD));
+            assert(p.fault == SP_NO_ITERATION);
+        }
+        sp_refresh_keep(&p);
+        sp_begin(&p);
+        assert(sp_keep_record(&p, RECORD));
+        assert(p.fault == SP_NO_ITERATION && notices == 1);
+    }
 }
 
 static void descriptor(uint32_t d, uint32_t r, uint32_t mode, uint32_t x, uint32_t z, uint32_t width)
@@ -405,6 +458,7 @@ static void failures(void)
 int main(void)
 {
     basic(); union_and_explicit(); modes_and_radii(); fallback_arguments_and_state5();
+    post_batch_keep(0); post_batch_keep(1);
     logical_execution_scope(); failures();
     printf("provider checks passed; caller-owned storage=%lu bytes\n", (unsigned long)sp_storage_size());
     return 0;

@@ -261,6 +261,7 @@ void sp_begin(void *ctx)
     if (p->snapshot_valid && !same_geometry(&h, &p->geometry)) { fault(p, SP_MAP); goto done; }
     p->geometry = h;
     p->iteration++; p->snapshot_valid = p->plan_valid = p->submitted = 0;
+    p->keep_stale = p->prior_keep_valid = 0;
     if (!refs_now(p, p->refs) ||
         !point(p, p->config.gc_global + 0x340, p->position[0])) goto done;
     for (i = 0; i < 2; ++i) {
@@ -396,6 +397,12 @@ static void submit_plan(sp_provider *p)
         args.width = p->tile.width; args.height = p->tile.height;
         args.rounded_x = (uint32_t)p->actors[0].rounded_x; args.rounded_z = (uint32_t)p->actors[0].rounded_z;
         args.containing_x = (uint32_t)p->actors[0].containing_x; args.containing_z = (uint32_t)p->actors[0].containing_z;
+        if (!p->prior_keep_valid) {
+            for (i = 0; i < p->plan.cell_count; ++i)
+                p->prior_keep_p2[i] = p->plan.keep_p2[i];
+            p->prior_keep_valid = 1;
+        }
+        p->keep_stale = 1;
         p->active_batch = ++p->batch_sequence;
         p->active_iteration = p->iteration;
         p->scope_active = 1;
@@ -417,11 +424,57 @@ void sp_submit(void *ctx, const sp_batch_args *args)
     clear_scope(p); p->busy = 0;
 }
 
+static int refresh_p2(sp_provider *p, float saved_pos[4], int32_t saved_coords[4])
+{
+    uint32_t i;
+    for (i = 0; i < 4; ++i) saved_pos[i] = p->position[1][i];
+    saved_coords[0] = p->actors[1].rounded_x;
+    saved_coords[1] = p->actors[1].rounded_z;
+    saved_coords[2] = p->actors[1].containing_x;
+    saved_coords[3] = p->actors[1].containing_z;
+    if (!actor_position(p, p->refs[1].actor, p->position[1]) ||
+        !coordinates(p, 1) || !same_refs(p)) {
+        for (i = 0; i < 4; ++i) p->position[1][i] = saved_pos[i];
+        p->actors[1].rounded_x = saved_coords[0];
+        p->actors[1].rounded_z = saved_coords[1];
+        p->actors[1].containing_x = saved_coords[2];
+        p->actors[1].containing_z = saved_coords[3];
+        return 0;
+    }
+    return 1;
+}
+
 void sp_refresh_keep(void *ctx)
 {
     sp_provider *p = (sp_provider *)ctx;
+    float saved_pos[4];
+    int32_t saved_coords[4];
+    uint32_t i, refreshed_p2 = 0;
     if (!enter(p)) return;
-    (void)make_plan(p, 0);
+    if (!p->snapshot_valid) { fault(p, SP_NO_ITERATION); goto done; }
+    if (!same_refs(p)) goto done;
+    if (p->refs[1].active) {
+        if (!refresh_p2(p, saved_pos, saved_coords)) goto done;
+        refreshed_p2 = 1;
+    }
+    if (!make_plan(p, 0)) {
+        if (refreshed_p2) {
+            for (i = 0; i < 4; ++i) p->position[1][i] = saved_pos[i];
+            p->actors[1].rounded_x = saved_coords[0];
+            p->actors[1].rounded_z = saved_coords[1];
+            p->actors[1].containing_x = saved_coords[2];
+            p->actors[1].containing_z = saved_coords[3];
+        }
+        goto done;
+    }
+    if (p->prior_keep_valid) {
+        for (i = 0; i < p->plan.cell_count; ++i) {
+            p->plan.keep_p2[i] |= p->prior_keep_p2[i];
+            p->prior_keep_p2[i] = p->plan.keep_p2[i];
+        }
+    }
+    p->keep_stale = 0;
+done:
     p->busy = 0;
 }
 
@@ -451,7 +504,7 @@ uint32_t sp_keep_record(void *ctx, uint32_t record)
     uint32_t x, z, layer, current;
     if (!p || p->fault != SP_OK) return 1;
     if (!enter(p)) return 1;
-    if (!p->plan_valid || !plan_epoch(p)) { fault(p, SP_NO_ITERATION); goto hold; }
+    if (!p->plan_valid || p->keep_stale || !plan_epoch(p)) { fault(p, SP_NO_ITERATION); goto hold; }
     if (!word(p, record, &x) || !word(p, record + 4, &z) || !word(p, record + 8, &layer)) goto hold;
     if (x >= p->config.width || z >= p->config.height || layer > 1 ||
         !word(p, p->geometry.table + (z * p->config.width + x) * 24u + layer * 4, &current) || current != record) {

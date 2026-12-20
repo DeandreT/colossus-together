@@ -82,6 +82,15 @@ test `-R <= cell-rounded < R` exactly represents the researched native
 `abs(cell-rounded+0.5) <= R`. It supports a mask before the type-3 unload-first
 path, without executing load/fog code.
 
+The provider must refresh before the next keep decision after a possibly
+suspended batch returns, even in solo P1. It re-reads active P2 and retains
+both pre-batch and refreshed interests through that iteration. A keep decision
+without the required refresh holds all records and sets sticky
+`SP_NO_ITERATION`. Size caller-owned provider storage with `sp_storage_size()`
+or `sizeof(sp_provider)` for the current build and align it to 16 bytes.
+An absent keep does not authorize release. The two-player streaming path
+remains disabled; the keep mask does not establish destructive-unload safety.
+
 `su_choose_layer` admits only the planned layer and native state **0 or 5**.
 This preserves `G+1EF58–1F028`: state 3 remains interested but produces no new
 request. State 5 remains eligible for selection. The native batcher trims leading

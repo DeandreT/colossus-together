@@ -87,6 +87,8 @@ typedef struct SP_ALIGN {
     su_output plan;
     su_tile tile;
     sp_native_coord native_coords[256] SP_ALIGN;
+    uint32_t keep_stale, prior_keep_valid;
+    uint8_t prior_keep_p2[SU_MAX_CELLS];
 } sp_provider;
 
 /* Initialization/reset only at an installer-owned quiescent boundary. Faults
@@ -96,7 +98,9 @@ typedef struct SP_ALIGN {
  * reset. The sticky retention barrier is not a normal unlimited hold policy.
  * Already submitted native work is not rolled back by this module. This is not
  * a resource-byte budget, a full-world capacity claim or async op-3 proof.
- * Config/state must be disjoint and the state must have 16-byte alignment. */
+ * Config/state must be disjoint. Allocate sp_storage_size() bytes (or
+ * sizeof(sp_provider) for this build) at 16-byte alignment; do not reuse an
+ * older storage size. */
 int sp_init(sp_provider *, const sp_config *);
 int sp_ee_read(void *, uint32_t, void *, uint32_t);
 size_t sp_storage_size(void);
@@ -105,7 +109,12 @@ void sp_submit(void *, const sp_batch_args *);
 uint32_t sp_predicate(void *, uint32_t x, uint32_t z, uint32_t layer,
                       uint32_t rounded_x, uint32_t rounded_z,
                       uint32_t containing_x, uint32_t containing_z);
+/* After a submit or fallback invokes a possibly suspended batch, refresh
+ * before the next keep decision even in solo P1. Refresh re-reads active
+ * P2 and retains the union of pre-batch and refreshed interests until the
+ * next successful sp_begin. Skipping refresh faults with SP_NO_ITERATION. */
 void sp_refresh_keep(void *);
+/* A zero keep result alone does not authorize releasing any resource. */
 uint32_t sp_keep_record(void *, uint32_t record);
 void sp_fallback(void *);
 
