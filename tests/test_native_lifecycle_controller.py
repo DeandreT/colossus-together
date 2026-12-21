@@ -66,6 +66,11 @@ class NativeControllerTests(unittest.TestCase):
             "active-inventory",
             "building-cancellation",
             "cancellation-faults",
+            "inventory-settles-before-cancel",
+            "inventory-settles-after-cancel",
+            "inventory-settles-during-cleanup",
+            "active-inventory-settles-with-child",
+            "active-inventory-settles-without-child",
         ):
             with self.subTest(scenario=scenario):
                 result = subprocess.run(
