@@ -79,6 +79,67 @@ static int fixed_test_outer(void *user, const LateHudFrame *frame, MchBuildMode 
     return 1;
 }
 
+static void fixed_shot_split_transition(void)
+{
+    static const struct {
+        MchBuildMode build;
+        unsigned split_prior, shot, fixed_prior, work;
+    } frames[] = {
+        {MCH_BUILD_SPLIT, 0, 0, 0, 0}, {MCH_BUILD_SPLIT, 1, 0, 0, 0},
+        {MCH_BUILD_FULLSCREEN, 0, 51, 0, 0}, {MCH_BUILD_FULLSCREEN, 0, 51, 3, 1},
+        {MCH_BUILD_FULLSCREEN, 0, 52, 4, 0}, /* Cut without changing the camera binding. */
+        {MCH_BUILD_SKIPPED, 0, 0, 0, 0},
+        {MCH_BUILD_SPLIT, 0, 0, 0, 0}, {MCH_BUILD_SPLIT, 7, 0, 0, 0},
+    };
+    for (int early = 0; early <= 1; ++early) {
+        FixedTest t = {0};
+        HistoryFixture *h = &t.pause.history;
+        history_setup(h, 0);
+        Fixture *f = &h->bank.prior.finish;
+        h->bank.prior.calls.late_packets = fixed_test_late;
+        h->bank.prior.calls.finish_outer = fixed_test_outer;
+        const uint32_t gameplay_mode = f->evidence.camera_mode;
+        const uint64_t identity = f->evidence.identity_gen;
+        for (unsigned i = 0; i < sizeof frames / sizeof frames[0]; ++i) {
+            const unsigned frame = i + 1, confirms = h->confirmations, verifies = t.verifies;
+            const MchBuildMode build = frames[i].build;
+            const unsigned split = build == MCH_BUILD_SPLIT, fixed = build == MCH_BUILD_FULLSCREEN;
+            const unsigned prior = frames[i].split_prior;
+            f->evidence.camera_mode = fixed ? f->state.decision.policy.fixed_point_cam_mode : gameplay_mode;
+            t.shot_id = frames[i].shot;
+            t.prior_frame = frames[i].fixed_prior;
+            assert(history_begin(h, frame, build == MCH_BUILD_SKIPPED, 1, early && i,
+                                 prior, prior) == MENU_FINISH_MORE);
+            assert(h->slots.build == build && h->stages == 2u * split);
+            assert(fixed_event_count(f, DRAW_0) == split && fixed_event_count(f, DRAW_1) == split &&
+                   fixed_event_count(f, DRAW_FULL) == fixed);
+            assert(fixed_event_count(f, HUD_0) == split && fixed_event_count(f, HUD_1) == split);
+            assert(fixed_event_count(f, COPY) == (unsigned)(early && i));
+            history_ui(h, frame);
+            assert(vh_slots_next(&h->history, frame, MENU_SLOT_LATE) == MENU_FINISH_MORE);
+            assert(f->late_build == build && t.verifies == verifies + fixed &&
+                   t.fixed.shot_id == frames[i].shot && !t.pause.verifies);
+            assert(fixed_event_count(f, FIXED_BEGIN) == frames[i].work &&
+                   fixed_event_count(f, FIXED_WORK) == frames[i].work &&
+                   fixed_event_count(f, FIXED_CLOSE) == frames[i].work);
+            assert(vh_slots_next(&h->history, frame, MENU_SLOT_COPY) == MENU_FINISH_MORE);
+            assert(fixed_event_count(f, COPY) == (i != 0u) && h->dispatches == i);
+            PausedSubmitCheck check;
+            assert(paused_history_before_submit(&t.pause.paused, &h->slots, frame, &check));
+            const MenuFinishStatus result = vh_slots_next(&h->history, frame, MENU_SLOT_SUBMIT);
+            paused_history_after_submit(&check, result);
+            assert(result == MENU_FINISH_OK && h->dispatches == frame);
+            assert(fixed_event_count(f, OUTER) == !split && fixed_event_count(f, SUBMIT) == 1);
+            assert(f->state.handoff.last_submitted_frame == frame && f->submitted.build == build);
+            assert(h->confirmations == confirms + split && h->history.committed_frame == (split ? frame : 0u) &&
+                   !t.pause.paused.prior_pause.frame_id);
+            assert(f->evidence.lifecycle_published == 1 && f->submitted.identity_gen == identity);
+            t.pause.retained = f->submitted;
+        }
+        drawing = NULL;
+    }
+}
+
 static void fixed_shot_cases(void)
 {
     static const struct {
@@ -146,4 +207,5 @@ static void fixed_shot_cases(void)
             assert(fixed_event_count(f, COPY) == (unsigned)(i != 0));
         }
     }
+    fixed_shot_split_transition();
 }
