@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "hud_packet.h"
+#include "hud_extra_restore.h"
 
 #include <math.h>
 
@@ -14,6 +15,7 @@ typedef struct {
     _Alignas(16) uint8_t backing[26 * HUD_PACKET_QWORD_BYTES];
     unsigned caps[2], regs[2], snapshots[2], chains[2], packets[2], refuse;
     const unsigned *contexts;
+    const HudExtraShadow *const *shadows;
 } HudTestFixture;
 
 static void hud_test_add(HudTestStream *s, uint64_t id, uint64_t value)
@@ -152,6 +154,35 @@ static int hud_test_draw(void *user, const LateHudFrame *frame, uint32_t incomin
     return 1;
 }
 
+static int hud_test_restore(const HudTestFixture *f, unsigned view, unsigned context)
+{
+    _Alignas(16) uint8_t area[(HUD_EXTRA_RESTORE_QWORDS + 2) * HUD_PACKET_QWORD_BYTES];
+    uint8_t *restore = area + HUD_PACKET_QWORD_BYTES;
+    const HudExtraShadow *saved = f->shadows[view];
+    memset(area, 0xa5, sizeof area);
+    const unsigned words = hud_extra_restore(restore, HUD_EXTRA_RESTORE_QWORDS, context, saved);
+    if (!words) {
+        hud_test_canary(area, 0, sizeof area);
+        return 0;
+    }
+    assert(words == HUD_EXTRA_RESTORE_QWORDS && saved);
+    /* The HUD established AC=1; the restore must keep it through PRIM. */
+    hud_test_bytes(f->backing + 3 * HUD_PACKET_QWORD_BYTES, 1);
+    const HudTestRegister expected[] = {
+        {0x46u + context, saved->test}, {0x41u + context, saved->alpha},
+        {0x46, saved->colclamp}, {0x00, saved->effective_prim},
+        {0x01, saved->rgbaq}, {0x1a, saved->prmodecont},
+    };
+    for (unsigned i = 0; i < words; ++i) {
+        const uint8_t *entry = restore + i * HUD_PACKET_QWORD_BYTES;
+        hud_test_bytes(entry, expected[i].value);
+        hud_test_bytes(entry + 8, expected[i].id); /* No PRMODE or draw kick. */
+    }
+    hud_test_canary(area, 0, HUD_PACKET_QWORD_BYTES);
+    hud_test_canary(area, (1 + words) * HUD_PACKET_QWORD_BYTES, sizeof area);
+    return 1;
+}
+
 static int hud_test_drain(void *user, const LateHudView *view)
 {
     HudTestFixture *f = user;
@@ -167,8 +198,7 @@ static int hud_test_drain(void *user, const LateHudView *view)
     if (f->contexts && !hide) hud_test_payload(packet, &f->expect);
     const int words = f->contexts ? hud_packet_take_for_context(&f->writer, context) :
                                    hud_packet_take(&f->writer);
-    assert(hud_packet_take(&f->writer) == -1);
-    if (f->contexts) assert(hud_packet_take_for_context(&f->writer, 2) == -1);
+    int restored = 1;
     if (hide || refused) {
         assert(words == (hide ? 0 : -1));
         hud_test_tag_clear(packet);
@@ -183,17 +213,25 @@ static int hud_test_drain(void *user, const LateHudView *view)
             expected.data[4].value = 0x246; /* PRIM.CTXT */
         }
         hud_test_validate(packet, (unsigned)words, &expected);
-        f->packets[index] = (unsigned)words;
+        if (f->shadows) {
+            restored = hud_test_restore(f, index, context);
+            /* Even a failed restore leaves the once-taken packet private and intact. */
+            hud_test_validate(packet, (unsigned)words, &expected);
+        }
+        if (restored) f->packets[index] = (unsigned)words;
     }
+    assert(hud_packet_take(&f->writer) == -1);
+    if (f->contexts) assert(hud_packet_take_for_context(&f->writer, 2) == -1);
     assert(f->regs[index] == (hide ? 0u : f->expect.count));
     hud_test_canary(f->backing, 0, 16);
     hud_test_canary(f->backing, 16 * (1 + (hide ? 1 : f->caps[index])), sizeof f->backing);
     assert(drain_view(user, view));
-    return words >= 0;
+    return words >= 0 && restored;
 }
 
-static void hud_test_frame(HudTestCase p1, HudTestCase p2, unsigned refuse,
-                           const unsigned contexts[2], int expect_hold)
+static void hud_test_group(HudTestCase p1, HudTestCase p2, unsigned refuse,
+                           const unsigned contexts[2], const HudExtraShadow *const shadows[2],
+                           int expect_hold)
 {
     HudTestFixture f = {0};
     MenuFinishCallbacks calls = setup(&f.base);
@@ -208,6 +246,7 @@ static void hud_test_frame(HudTestCase p1, HudTestCase p2, unsigned refuse,
     f.cases[1] = p2;
     f.refuse = refuse;
     f.contexts = contexts;
+    f.shadows = shadows;
     memset(f.backing, 0xa5, sizeof f.backing);
     const MenuFinishStatus result = menu_finish_frame(&f.base.state, 1, camera, 0, &calls);
     assert(f.base.state.hud.attempted_frame == 1 && f.base.state.hud.attempted_views == 3);
@@ -221,6 +260,12 @@ static void hud_test_frame(HudTestCase p1, HudTestCase p2, unsigned refuse,
         assert(result == MENU_FINISH_OK && f.base.submitted.frame_id == 1 &&
                f.base.state.handoff.phase == MCH_PENDING_COPY);
     }
+}
+
+static void hud_test_frame(HudTestCase p1, HudTestCase p2, unsigned refuse,
+                           const unsigned contexts[2], int expect_hold)
+{
+    hud_test_group(p1, p2, refuse, contexts, NULL, expect_hold);
 }
 
 enum HudTestDefect {
@@ -277,6 +322,55 @@ static void hud_test_reject_substituted(unsigned context)
     hud_test_tag_clear(area);
 }
 
+static void hud_test_restore_cases(HudTestCase ready, HudTestCase missing)
+{
+    const unsigned c12[] = {1, 2}, c21[] = {2, 1};
+    const uint64_t raw[] = {0x006, 0x206};
+    HudExtraShadow saved[] = {
+        {0x50001, UINT64_C(0x2000000064), 0, 0, 0, UINT64_C(0x4000000011223344), 1},
+        {0x60027, UINT64_C(0x1000000064), 0, 0, 0, UINT64_C(0x3f00000055667788), 2},
+    };
+    /* AC=0 keeps the primitive bits from raw PRIM and attributes from PRMODE. */
+    saved[0].effective_prim = (raw[0] & 7u) | 0x200u;
+    saved[1].effective_prim = raw[1] & 7u;
+    assert(saved[0].effective_prim == 0x206 && saved[1].effective_prim == 0x006);
+    const HudExtraShadow *shadows[] = {&saved[0], &saved[1]};
+    hud_test_group(ready, ready, 0, c12, shadows, 0);
+
+    saved[0].prmodecont = saved[1].prmodecont = 1;
+    const HudExtraShadow *reversed[] = {&saved[1], &saved[0]};
+    hud_test_group(ready, ready, 0, c21, reversed, 0);
+    const HudExtraShadow *unproved[] = {&saved[0], NULL};
+    hud_test_group(ready, missing, 0, c12, unproved, 0);
+    hud_test_group(ready, ready, 0, c12, unproved, 1);
+    const HudExtraShadow *wrong_context[] = {&saved[0], &saved[0]};
+    hud_test_group(ready, ready, 0, c12, wrong_context, 1);
+
+    static const uint32_t bad_q[] = {
+        0, 0x80000000u, 0x7f800000u, 0xff800000u, 0x7fc00001u, 0xffc00001u,
+    };
+    for (unsigned i = 0; i < sizeof bad_q / sizeof bad_q[0]; ++i) {
+        saved[1].rgbaq = (uint64_t)bad_q[i] << 32;
+        hud_test_group(ready, ready, 0, c12, shadows, 1);
+    }
+
+    _Alignas(16) uint8_t area[(HUD_EXTRA_RESTORE_QWORDS + 1) * HUD_PACKET_QWORD_BYTES];
+    memset(area, 0xa5, sizeof area);
+    assert(!hud_extra_restore(area, HUD_EXTRA_RESTORE_QWORDS - 1, 1, &saved[0]));
+    assert(!hud_extra_restore(area + 1, HUD_EXTRA_RESTORE_QWORDS, 1, &saved[0]));
+    hud_test_canary(area, 0, sizeof area);
+    _Alignas(16) union {
+        HudExtraShadow shadow;
+        uint8_t bytes[HUD_EXTRA_RESTORE_QWORDS * HUD_PACKET_QWORD_BYTES];
+    } overlap;
+    memset(&overlap, 0xa5, sizeof overlap);
+    overlap.shadow = saved[0];
+    uint8_t before[sizeof overlap];
+    memcpy(before, &overlap, sizeof before);
+    assert(!hud_extra_restore(&overlap, HUD_EXTRA_RESTORE_QWORDS, 1, &overlap.shadow));
+    assert(memcmp(before, &overlap, sizeof before) == 0);
+}
+
 static void hud_packet_cases(void)
 {
     const uint32_t offsets[2][2] = {
@@ -309,6 +403,7 @@ static void hud_packet_cases(void)
     hud_test_frame(tests[6][0], tests[6][1], 0, (const unsigned[]){1, 3}, 1);
     hud_test_reject_substituted(1);
     hud_test_reject_substituted(2);
+    hud_test_restore_cases(tests[6][0], tests[8][1]);
     for (unsigned view = 0; view < 2; ++view) {
         dc[view][0x60 / 4] = offsets[view][0];
         dc[view][0x64 / 4] = offsets[view][1];

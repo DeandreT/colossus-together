@@ -14,6 +14,7 @@ from local_config import ee_tool
 SOURCE = Path(__file__).resolve().parents[1] / "render_state" / "menu_camera"
 STAGED_INTERVALS = SOURCE / "finish" / "staged_intervals.c"
 HUD_PACKET = SOURCE / "late_hud" / "hud_packet.c"
+HUD_EXTRA_RESTORE = SOURCE / "late_hud" / "hud_extra_restore.c"
 SPLIT_SETUP = SOURCE / "finish" / "split_setup_packet.c"
 SPLIT_SETUP_TEST = SPLIT_SETUP.with_name("test_split_setup_packet.c")
 SPLIT_BANK = SOURCE / "finish" / "menu_split_bank.c"
@@ -65,7 +66,9 @@ def run_menu_camera_host(tmp_path, sanitize, sources):
     ):
         flags += ["-fPIE", "-pie"]
 
-    finish_helpers = (SHADOW_GEOMETRY, STAGED_INTERVALS, HUD_PACKET) if FINISH_TEST in sources else ()
+    finish_helpers = (
+        (SHADOW_GEOMETRY, STAGED_INTERVALS, HUD_PACKET, HUD_EXTRA_RESTORE) if FINISH_TEST in sources else ()
+    )
     executable = tmp_path / "test-menu-camera"
     linked_sources = (*sources, *BANK_SOURCES) if FINISH_TEST in sources else sources
     subprocess.run(
@@ -170,6 +173,8 @@ def test_menu_camera_freestanding_ee(tmp_path):
     objects.insert(3, recorder)
     hud_writer = compile_ee_object(compiler, HUD_PACKET, tmp_path)
     objects.insert(4, hud_writer)
+    hud_restore = compile_ee_object(compiler, HUD_EXTRA_RESTORE, tmp_path)
+    objects.insert(5, hud_restore)
     bank_objects = {source: compile_ee_object(compiler, source, tmp_path) for source in BANK_SOURCES}
     combined = tmp_path / "menu_camera_finish.o"
     linker = subprocess.check_output([compiler, "-print-prog-name=ld"], text=True).strip()
@@ -178,7 +183,7 @@ def test_menu_camera_freestanding_ee(tmp_path):
         check=True,
     )
     nm = subprocess.check_output([compiler, "-print-prog-name=nm"], text=True).strip()
-    for helper in (recorder, hud_writer):
+    for helper in (recorder, hud_writer, hud_restore):
         assert not subprocess.check_output([nm, "-u", helper], text=True).strip()
     bank_imports = subprocess.check_output([nm, "-u", bank_objects[SPLIT_BANK]], text=True)
     assert sorted(line.split()[-1] for line in bank_imports.splitlines()) == [

@@ -62,3 +62,19 @@ or retry, while a missing snapshot still skips normally.
 
 Reuse storage only after the last reader. The writer issues nothing and
 does not draw or establish authority, lifetime or completion.
+
+### Optional extra numerical restore
+
+For PCSX2 2.8.2 semantics, `hud_extra_restore` can encode the six
+additional A+D words for a positive, once-taken HUD packet. It needs
+independently verified target setup and restoration, and a current shadow
+of the full legal effective words, including finite nonzero latch Q.
+Keep HUD AC=1 through the effective PRIM write and restore saved AC last.
+The helper does not gather state, restore targets or hidden state, add a
+tag, or issue work.
+
+Keep the whole group private if extra restoration cannot be encoded.
+A zero-packet snapshot skip needs no extra restore. At a serialized
+boundary with no primitive in progress, preserve the group's setup, HUD
+and restoration order and start subsequent work with a fresh nonempty
+GIFtag.
