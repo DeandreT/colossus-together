@@ -144,6 +144,28 @@ effective alternative of a registered pad or hotkey fail before writing;
 disconnected pads and disabled multitap slots are ignored. This check does not
 cover a later launch with a different CRC.
 
+Use `--check-coop-bindings` (Python: `check_coop_bindings=True`) with an explicit
+serial and CRC to check the private configuration before writing. Both emulated
+main slots, Pad1 (port 1A) and Pad2 (port 2A), must be DualShock2 and have a
+supported direct input. Pad type resolves game → named profile → main; the
+binding map follows the rules above. The check reports a shared input and the
+two pad actions using it, including overlaps on secondary alternatives and
+individual members of `&` combinations. PCSX2 handles direct pad bindings as
+axes, so a combination member can activate the action on its own.
+
+The check covers common exact Qt keyboard names (letters, digits, F1–F12,
+arrows, and common navigation/modifier keys), standard SDL buttons, signed
+stick axes, and the auto-mapper's `+LeftTrigger` and `+RightTrigger`. It treats
+leading zeroes in SDL device numbers as aliases and opposite stick signs as
+distinct. Negative trigger directions are unsupported. Blank, motor and
+disabled bindings do not count. `Pressure` and `Analog` (mode toggle) are
+checked for overlaps, but neither qualifies as the pad's direct action.
+Nonblank macro triggers, unsupported source spellings or aliases, SDL hints
+with active SDL bindings, malformed combinations, and unmodeled scaling,
+deadzone or inversion settings are inconclusive. A pass means disjoint
+supported configured inputs, not connected hardware, independent devices, or
+a playable layout. The check does not change the generated files or manifest.
+
 For hardware-rendering tests without taking over the desktop, use an explicitly
 headless compositor and its own Xwayland display. An Xvfb display alone may not
 provide a Vulkan presentation queue, and software-rendered OpenGL results are

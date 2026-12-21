@@ -134,6 +134,15 @@ _PROFILE_BINDING = re.compile(
     rf"|(?:[+-]|Full){_SDL_AXIS}|(?:[+-]|Full)(?:Joy)?Axis[0-9]+~?"
     r"|(?:Joy)?Button[0-9]+|Hat[0-9]+(?:North|East|South|West)|LargeMotor|SmallMotor|Haptic)"
 )
+_COOP_KEYBOARD = re.compile(
+    r"Keyboard/(?:[A-Z0-9]|F(?:[1-9]|1[0-2])|Left|Right|Up|Down|Home|End|PageUp"
+    r"|PageDown|Space|Tab|Backspace|Return|Enter|Escape|Shift|Control|Alt|Insert|Delete|Pause)"
+)
+_COOP_SDL = re.compile(
+    rf"SDL-([0-9]+)/({_SDL_BUTTONS}|[+-](?:Left|Right)[XY]|\+(?:Left|Right)Trigger)"
+)
+_COOP_ZERO = r"0(?:\.0+)?"
+_COOP_ONE = r"1(?:\.0+)?"
 _PAUSE_KEY = "Keyboard/Pause"
 _TOGGLE_PAUSE = ("hotkeys", "togglepause")
 _ACCOUNT_INI = "secrets.ini"
@@ -437,6 +446,125 @@ def _check_pause_binding(
     return count == 0
 
 
+def _coop_setting(layers, section, key, default, supported=None):
+    values = next(
+        (layer[section, key] for layer in layers if (section, key) in layer), []
+    )
+    if len(values) > 1:
+        raise ProfileError(f"Co-op bindings inconclusive: ambiguous {section}/{key}")
+    value = values[0] if values else default
+    if supported is not None and not re.fullmatch(supported, value):
+        raise ProfileError(
+            f"Co-op bindings inconclusive: unsupported {section}/{key} = {value!r}"
+        )
+    return value
+
+
+def _coop_sdl_enabled(layers):
+    enabled = _pcsx2_bool(_coop_setting(layers, "inputsources", "sdl", "true"))
+    if enabled is None:
+        raise ProfileError("Co-op bindings inconclusive: unsupported InputSources/SDL")
+    if enabled and any(
+        section == "sdlhints" for layer in layers for section, _ in layer
+    ):
+        raise ProfileError("Co-op bindings inconclusive: custom SDLHints")
+    return enabled
+
+
+def _coop_input_key(part, location):
+    if _COOP_KEYBOARD.fullmatch(part):
+        return part
+    if match := _COOP_SDL.fullmatch(part):
+        device, control = match.groups()
+        index = device.lstrip("0") or "0"
+        # PCSX2 stores the parsed SDL source index in eight bits.
+        if len(index) <= 3 and int(index) <= 255:
+            return f"SDL-{index}/{control}"
+    raise ProfileError(
+        f"Co-op bindings inconclusive: unsupported input {part!r} at {location}"
+    )
+
+
+def _check_coop_bindings(controls, layers):
+    """Check configured direct input identities on the two emulated main slots."""
+    pads = {}
+    pads_with_actions = set()
+    sdl_enabled = None
+    for section, default in (("pad1", "DualShock2"), ("pad2", "None")):
+        pad_type = _coop_setting(layers, section, "type", default)
+        if pad_type != "DualShock2":
+            raise ProfileError(
+                f"Co-op bindings require DualShock2 on {section}; effective Type = {pad_type!r}"
+            )
+
+        # Pad-wide transforms use the layered settings, unlike per-action
+        # Scale/Deadzone, which come from the binding map itself.
+        for key in ("invertl", "invertr"):
+            _coop_setting(layers, section, key, "0", "0")
+        for key in ("deadzone", "buttondeadzone"):
+            _coop_setting(layers, section, key, "0", _COOP_ZERO)
+        _coop_setting(layers, section, "axisscale", "1.33", rf"{_COOP_ONE}|1\.330*")
+        _coop_setting(layers, section, "pressuremodifier", "1", rf"{_COOP_ONE}|0\.50*")
+
+        inputs = {}
+        for (pad, action), values in controls.items():
+            if pad != section or not any(values):
+                continue
+            location = f"{section}/{action}"
+            if re.fullmatch(r"macro(?:[1-9]|1[0-6])", action):
+                raise ProfileError(
+                    f"Co-op bindings inconclusive: macro trigger at {location}"
+                )
+            if not _PAD_BINDING.fullmatch(action):
+                continue
+            scale = _coop_setting(
+                (controls,),
+                section,
+                f"{action}scale",
+                "1",
+                rf"{_COOP_ZERO}|{_COOP_ONE}",
+            )
+            if re.fullmatch(_COOP_ZERO, scale):
+                continue
+            _coop_setting((controls,), section, f"{action}deadzone", "0", _COOP_ZERO)
+            for value in filter(None, values):
+                parts = [part.strip(" \t") for part in value.split("&")]
+                if len(parts) > 4 or not all(parts):
+                    raise ProfileError(
+                        f"Co-op bindings inconclusive: invalid chord at {location}"
+                    )
+                if any(part.startswith("SDL-") for part in parts):
+                    if sdl_enabled is None:
+                        sdl_enabled = _coop_sdl_enabled(layers)
+                    if not sdl_enabled:
+                        # An unavailable source prevents the whole chord from registering.
+                        continue
+                keys = [_coop_input_key(part, location) for part in parts]
+                event_keys = {key.replace("/+", "/").replace("/-", "/") for key in keys}
+                if len(event_keys) != len(keys):
+                    raise ProfileError(
+                        f"Co-op bindings inconclusive: repeated chord input at {location}"
+                    )
+                # PCSX2 uses axis handlers for all direct pad actions. A
+                # member can activate the pad without the rest of the chord.
+                for key in keys:
+                    inputs.setdefault(key, location)
+                if action not in ("analog", "pressure"):
+                    pads_with_actions.add(section)
+        pads[section] = inputs
+
+    for key, first in pads["pad1"].items():
+        if second := pads["pad2"].get(key):
+            raise ProfileError(
+                f"Co-op binding overlap: {key} is mapped to {first} and {second}"
+            )
+    for section in pads:
+        if section not in pads_with_actions:
+            raise ProfileError(
+                f"Co-op bindings require a supported direct input on {section}"
+            )
+
+
 def _add_pause_alternative(data):
     """Insert one SimpleIni multikey without reserializing existing bindings."""
     body = data.removeprefix(BOM_UTF8)
@@ -504,6 +632,7 @@ def prepare_profile(
     selected_crc=None,
     allowed_source_dirs=(),
     dry_run=False,
+    check_coop_bindings=False,
 ):
     """Return a JSON-safe manifest with source and copied-file SHA-256 hashes.
 
@@ -511,12 +640,17 @@ def prepare_profile(
     parent). ``allowed_source_dirs`` explicitly authorizes additional local
     source directories. Slot is 1..65535; renderer must be a nonnegative int.
     ``selected_crc`` requires ``selected_serial`` and selects one revision.
+    ``check_coop_bindings`` checks configured Pad1/Pad2 inputs for that revision.
     No source files, running processes, Steam settings, or remote assets change.
     """
     if type(pine_slot) is not int or not 1 <= pine_slot <= 65535:
         raise ProfileError("PINE slot must be an integer in 1..65535")
     if type(renderer) is not int or renderer < 0:
         raise ProfileError("Renderer must be a nonnegative integer")
+    if check_coop_bindings and (selected_serial is None or selected_crc is None):
+        raise ProfileError(
+            "check_coop_bindings requires selected_serial and selected_crc"
+        )
     if selected_serial is not None and (
         not isinstance(selected_serial, str)
         or not re.fullmatch(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", selected_serial)
@@ -754,6 +888,8 @@ def prepare_profile(
             "the base settings",
             pad_layers=(base_entries,),
         )
+        if check_coop_bindings:
+            _check_coop_bindings(base_entries, (base_entries,))
     extend_profiles = set()
     for path, game, alternatives, filename in selected_games:
         # GetStringList takes the first layer with entries, even a single "".
@@ -764,14 +900,18 @@ def prepare_profile(
             named, filename
         )
         layered_files = f"{path.name} or PCSX2.ini"
+        controls = named if named is not None else layered
+        pad_layers = (game_entries, named or {}, base_entries)
         add_pause = _check_pause_binding(
             named if use_profile_hotkeys else layered,
-            named if named is not None else layered,
+            controls,
             filename if use_profile_hotkeys else layered_files,
             filename if named is not None else layered_files,
             path.name,
-            pad_layers=(game_entries, named or {}, base_entries),
+            pad_layers=pad_layers,
         )
+        if check_coop_bindings:
+            _check_coop_bindings(controls, pad_layers)
         data = _dump(game, alternatives)
         if add_pause:
             if use_profile_hotkeys:
@@ -868,6 +1008,11 @@ def main():
     )
     parser.add_argument("--allowed-source-dir", action="append", default=[])
     parser.add_argument("--no-copy-source-settings", action="store_true")
+    parser.add_argument(
+        "--check-coop-bindings",
+        action="store_true",
+        help="Check Pad1/Pad2 inputs; requires --selected-serial and --selected-crc",
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     try:
@@ -881,6 +1026,7 @@ def main():
             selected_crc=args.selected_crc,
             allowed_source_dirs=args.allowed_source_dir,
             dry_run=args.dry_run,
+            check_coop_bindings=args.check_coop_bindings,
         )
     except (ProfileError, OSError) as exc:
         parser.exit(2, f"Profile not prepared: {exc}\n")

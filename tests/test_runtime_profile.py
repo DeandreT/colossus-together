@@ -1335,3 +1335,416 @@ def test_revision_cli_accepts_pair_and_rejects_crc_alone(
     assert error.value.code == 2
     assert "selected_crc requires selected_serial" in capsys.readouterr().err
     assert not destination.exists()
+
+
+_COOP_OPTIONS = _REVISION | {"check_coop_bindings": True}
+
+
+@pytest.mark.parametrize(
+    "options", [{}, {"selected_serial": "SCUS-97472"}, {"selected_crc": "C19A374E"}]
+)
+def test_coop_requires_exact_revision(source, tmp_path, options):
+    destination = tmp_path / "absent" / "private"
+    with pytest.raises(ProfileError, match="requires selected_serial and selected_crc"):
+        prepare_profile(source, destination, check_coop_bindings=True, **options)
+    assert not destination.parent.exists()
+
+
+@pytest.mark.parametrize(
+    ("pad2", "error"),
+    [
+        ("Cross = Keyboard/J\n", "require DualShock2 on pad2.*None"),
+        ("Type = None\nCross = Keyboard/J\n", "require DualShock2 on pad2.*None"),
+        ("Type =\nCross = Keyboard/J\n", "require DualShock2 on pad2"),
+        ("Type = dualshock2\nCross = Keyboard/J\n", "require DualShock2 on pad2"),
+        (
+            "Type = DualShock2\nCross =\nLargeMotor = SDL-0/LargeMotor\n",
+            "direct input on pad2",
+        ),
+        (
+            "Type = DualShock2\nCross = Keyboard/J\nCross = Keyboard/K\n",
+            "overlap: Keyboard/K.*pad1/cross.*pad2/cross",
+        ),
+        (
+            "Type = DualShock2\nSquare = Keyboard/F8 & Keyboard/K\n",
+            "overlap: Keyboard/K.*pad1/cross.*pad2/square",
+        ),
+        (
+            "Type = DualShock2\nCross = Keyboard/UnknownKey\n",
+            "unsupported input 'Keyboard/UnknownKey'.*pad2/cross",
+        ),
+        (
+            "Type = DualShock2\nCross = Keyboard/J & Keyboard/J\n",
+            "repeated chord input at pad2/cross",
+        ),
+        (
+            "Type = DualShock2\nCross = Keyboard/J & Keyboard/L & Keyboard/F1 & Keyboard/F2 & Keyboard/F3\n",
+            "invalid chord at pad2/cross",
+        ),
+        (
+            "Type = DualShock2\nCross = Keyboard/J\nCrossScale = 0.0\n",
+            "direct input on pad2",
+        ),
+        (
+            "Type = DualShock2\nCross = Keyboard/J\nCrossDeadzone = 0.5\n",
+            "unsupported pad2/crossdeadzone",
+        ),
+        (
+            "Type = DualShock2\nCross = Keyboard/J\nInvertL = 1\n",
+            "unsupported pad2/invertl",
+        ),
+        (
+            "Type = DualShock2\nCross = SDL-0/FaceSouth\n[InputSources]\nSDL = false\n",
+            "direct input on pad2",
+        ),
+        (
+            "Type = DualShock2\nCross = SDL-0/FaceSouth\n[InputSources]\nSDL = unknown\n",
+            "unsupported InputSources/SDL",
+        ),
+        (
+            "Type = DualShock2\nCross = SDL-256/FaceSouth\n",
+            "unsupported input 'SDL-256/FaceSouth'",
+        ),
+        (
+            "Type = DualShock2\nL2 = SDL-0/-LeftTrigger\n",
+            "unsupported input 'SDL-0/-LeftTrigger'",
+        ),
+        (
+            "Type = DualShock2\nR2 = SDL-00/-RightTrigger\n",
+            "unsupported input 'SDL-00/-RightTrigger'",
+        ),
+        (
+            "Type = DualShock2\nCross = SDL-0/FaceSouth\n[SDLHints]\nSDL_GAMECONTROLLERCONFIG = custom\n",
+            "custom SDLHints",
+        ),
+    ],
+)
+def test_coop_rejects_effective_selected_game_without_writes(
+    source, tmp_path, pad2, error
+):
+    game = source / "gamesettings/SCUS-97472_C19A374E.ini"
+    game.write_text("[Pad2]\n" + pad2)
+    before = snapshot(source)
+    destination = tmp_path / "absent" / "private"
+    prepare_profile(source, destination, dry_run=True, **_REVISION)
+    with pytest.raises(ProfileError, match=error):
+        prepare_profile(source, destination, **_COOP_OPTIONS)
+    assert snapshot(source) == before
+    assert not destination.parent.exists()
+
+
+@pytest.mark.parametrize("game_name", [None, "SCUS-97472_C19A374E.ini", "C19A374E.ini"])
+def test_coop_game_or_base_fallback_preserves_hashes_and_reopen(
+    source, tmp_path, game_name
+):
+    settings = (
+        "[Pad2]\nType = DualShock2\nCross = Keyboard/J & Keyboard/F8\n"
+        "Square = Keyboard/K\nSquareScale = 0\n"
+    )
+    if game_name is None:
+        path = source / "inis/PCSX2.ini"
+        settings = path.read_text() + settings
+    else:
+        path = source / "gamesettings" / game_name
+    path.write_text(settings)
+    destination = tmp_path / "private"
+    before = snapshot(source)
+    expected = prepare_profile(source, destination, dry_run=True, **_REVISION)
+    assert (
+        prepare_profile(source, destination, dry_run=True, **_COOP_OPTIONS) == expected
+    )
+    assert not destination.exists()
+    assert prepare_profile(source, destination, **_COOP_OPTIONS) == expected
+    data = snapshot(destination)
+    assert {
+        name: hashlib.sha256(data[name]).hexdigest() for name in expected["files"]
+    } == expected["files"]
+    mtimes = {path: path.stat().st_mtime_ns for path in destination.rglob("*")}
+    assert prepare_profile(source, destination, **_REVISION) == expected
+    assert prepare_profile(source, destination, **_COOP_OPTIONS) == expected
+    assert {path: path.stat().st_mtime_ns for path in mtimes} == mtimes
+    assert snapshot(destination) == data
+    assert snapshot(source) == before
+    card = destination / "PCSX2/memcards/card.ps2"
+    card.write_bytes(b"edited synthetic card")
+    with pytest.raises(ProfileError, match="changed"):
+        prepare_profile(source, destination, **_COOP_OPTIONS)
+    assert card.read_bytes() == b"edited synthetic card"
+
+
+@pytest.mark.parametrize(
+    ("second", "overlap"),
+    [
+        ("SDL-01/FaceSouth", None),
+        ("SDL-00/FaceSouth", "SDL-0/FaceSouth"),
+        ("SDL-00/+LeftX", None),
+        ("SDL-000/-LeftX", "SDL-0/-LeftX"),
+    ],
+)
+def test_coop_no_copy_uses_selected_game_and_compares_signed_sdl_inputs(
+    source, tmp_path, second, overlap
+):
+    game = source / "gamesettings/SCUS-97472_C19A374E.ini"
+    (game.parent / "C19A374E.ini").write_text("[Folders]\nBios = unapproved\n")
+    game.write_text(
+        "[Pad1]\nCross = SDL-0/FaceSouth\nLLeft = SDL-0/-LeftX\n"
+        f"[Pad2]\nType = DualShock2\nSquare = Keyboard/K\nSquare = {second}\n"
+    )
+    destination = tmp_path / "private"
+    options = _COOP_OPTIONS | {"copy_source_settings": False, "dry_run": True}
+    if overlap is None:
+        manifest = prepare_profile(source, destination, **options)
+        assert str(game) in manifest["sources"]
+    else:
+        with pytest.raises(
+            ProfileError, match=r"overlap: SDL-0/.*pad1/.*pad2/square"
+        ) as exc:
+            prepare_profile(source, destination, **options)
+        assert overlap in str(exc.value)
+    with pytest.raises(ProfileError, match="require DualShock2 on pad2"):
+        prepare_profile(source, destination, **(options | {"selected_crc": "DEADBEEF"}))
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize(
+    ("main_type", "game_extra", "named_pad2", "error"),
+    [
+        ("DualShock2", "", "Cross = Keyboard/J\n", None),
+        ("None", "", "Type = DualShock2\nCross = Keyboard/J\n", None),
+        ("None", "Type = DualShock2\n", "Type = None\nCross = Keyboard/J\n", None),
+        (
+            "DualShock2",
+            "Type = None\n",
+            "Type = DualShock2\nCross = Keyboard/J\n",
+            "effective Type = 'None'",
+        ),
+        ("DualShock2", "", "Cross =\n", "direct input on pad2"),
+        (
+            "DualShock2",
+            "",
+            "Type = None\nType = DualShock2\nCross = Keyboard/J\n",
+            "ambiguous pad2/type",
+        ),
+        (
+            "DualShock2",
+            "",
+            "Cross = Keyboard/J\nMacro1 = Keyboard/K\n",
+            "macro trigger at pad2/macro1",
+        ),
+        (
+            "DualShock2",
+            "",
+            "Cross = Pointer-0/LeftButton\n",
+            "unsupported input 'Pointer-0/LeftButton'",
+        ),
+        ("DualShock2", "", "Cross = SDL-0/A\n", "unsupported input 'SDL-0/A'"),
+        (
+            "DualShock2",
+            "",
+            "Cross = SDL-01/-LeftX & SDL-1/+LeftX\n",
+            "repeated chord input",
+        ),
+        (
+            "DualShock2",
+            "[InputSources]\nSDL = false\n",
+            "Cross = SDL-0/FaceSouth & Keyboard/K\nCross = Keyboard/J\n",
+            None,
+        ),
+    ],
+)
+def test_coop_named_map_is_exclusive_but_uses_layered_type_and_source(
+    source, tmp_path, main_type, game_extra, named_pad2, error
+):
+    main_ini = source / "inis/PCSX2.ini"
+    main_ini.write_text(
+        main_ini.read_text()
+        + f"[Pad2]\nType = {main_type}\nCross = Keyboard/K\nMacro1 = Keyboard/K\nCrossScale = 0\n"
+    )
+    game = source / "gamesettings/SCUS-97472_C19A374E.ini"
+    game.write_text(
+        "[EmuCore]\nInputProfileName = Tiny\n[Pad2]\nCross = Keyboard/K\n" + game_extra
+    )
+    named = source / "inputprofiles/Tiny.ini"
+    named.parent.mkdir()
+    named.write_text(
+        "[InputSources]\nSDL = true\n[Pad1]\nCross = Keyboard/K\n[Pad2]\n" + named_pad2
+    )
+    destination = tmp_path / "private"
+    options = _COOP_OPTIONS | {"dry_run": True}
+    assert (
+        "PCSX2/inputprofiles/Tiny.ini"
+        in prepare_profile(source, destination, dry_run=True, **_REVISION)["files"]
+    )
+    if error is None:
+        prepare_profile(source, destination, **options)
+    else:
+        with pytest.raises(ProfileError, match=error):
+            prepare_profile(source, destination, **options)
+    assert not destination.exists()
+
+
+def test_coop_game_blank_shadows_main_binding_and_cli_reports_failure(
+    source, tmp_path, monkeypatch, capsys
+):
+    main_ini = source / "inis/PCSX2.ini"
+    main_ini.write_text(
+        main_ini.read_text() + "[Pad2]\nType = DualShock2\nCross = Keyboard/J\n"
+    )
+    game = source / "gamesettings/SCUS-97472_C19A374E.ini"
+    game.write_text("[Pad2]\nCross =\n")
+    destination = tmp_path / "private"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "runtime.profile",
+            str(source),
+            str(destination),
+            "--selected-serial",
+            "SCUS-97472",
+            "--selected-crc",
+            "C19A374E",
+            "--check-coop-bindings",
+            "--dry-run",
+        ],
+    )
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2
+    assert "direct input on pad2" in capsys.readouterr().err
+    assert not destination.exists()
+    game.write_text("[Pad2]\nCross =\nSquare = Keyboard/F8\n")
+    main()
+    assert json.loads(capsys.readouterr().out)["selected_crc"] == "C19A374E"
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_coop_accepts_two_standard_sdl_auto_mappings(source, tmp_path, named):
+    def standard_pad(pad, device):
+        return (
+            f"[Pad{pad}]\nType = DualShock2\n"
+            f"Cross = {device}/FaceSouth\nCircle = {device}/FaceEast\n"
+            f"Square = {device}/FaceWest\nTriangle = {device}/FaceNorth\n"
+            f"Up = {device}/DPadUp\nDown = {device}/DPadDown\n"
+            f"Left = {device}/DPadLeft\nRight = {device}/DPadRight\n"
+            f"Select = {device}/Back\nStart = {device}/Start\nAnalog = {device}/Guide\n"
+            f"L1 = {device}/LeftShoulder\nR1 = {device}/RightShoulder\n"
+            f"L2 = {device}/+LeftTrigger\nR2 = {device}/+RightTrigger\n"
+            f"L3 = {device}/LeftStick\nR3 = {device}/RightStick\n"
+            f"LLeft = {device}/-LeftX\nLRight = {device}/+LeftX\n"
+            f"LUp = {device}/-LeftY\nLDown = {device}/+LeftY\n"
+            f"RLeft = {device}/-RightX\nRRight = {device}/+RightX\n"
+            f"RUp = {device}/-RightY\nRDown = {device}/+RightY\n"
+            f"LargeMotor = {device}/LargeMotor\nSmallMotor = {device}/SmallMotor\n"
+        )
+
+    game = source / "gamesettings/SCUS-97472_C19A374E.ini"
+    bindings = standard_pad(1, "SDL-0") + standard_pad(2, "SDL-1")
+    if named:
+        profile = source / "inputprofiles/Auto.ini"
+        profile.parent.mkdir()
+        profile.write_text(bindings)
+        game.write_text("[EmuCore]\nInputProfileName = Auto\n")
+    else:
+        game.write_text(bindings)
+    destination = tmp_path / "private"
+    copy_options = {"copy_source_settings": False}
+    expected = prepare_profile(
+        source, destination, dry_run=True, **copy_options, **_REVISION
+    )
+    assert (
+        prepare_profile(
+            source, destination, dry_run=True, **copy_options, **_COOP_OPTIONS
+        )
+        == expected
+    )
+    assert not destination.exists()
+    assert (
+        prepare_profile(source, destination, **copy_options, **_COOP_OPTIONS)
+        == expected
+    )
+    assert prepare_profile(source, destination, **copy_options, **_REVISION) == expected
+
+
+@pytest.mark.parametrize(
+    ("action", "trigger"), [("L2", "+LeftTrigger"), ("R2", "+RightTrigger")]
+)
+@pytest.mark.parametrize("secondary_pad", [1, 2])
+def test_coop_reports_either_players_secondary_trigger_overlap(
+    source, tmp_path, action, trigger, secondary_pad
+):
+    primary_pad = 3 - secondary_pad
+    device = primary_pad - 1
+    game = source / "gamesettings/SCUS-97472_C19A374E.ini"
+    game.write_text(
+        f"[Pad{primary_pad}]\nType = DualShock2\n{action} = SDL-{device}/{trigger}\n"
+        f"[Pad{secondary_pad}]\nType = DualShock2\nSquare = Keyboard/J\n"
+        f"Square = SDL-00{device}/{trigger}\n"
+    )
+    destination = tmp_path / "absent" / "private"
+    prepare_profile(source, destination, dry_run=True, **_REVISION)
+    with pytest.raises(ProfileError, match="Co-op binding overlap") as exc:
+        prepare_profile(source, destination, **_COOP_OPTIONS)
+    for fragment in (
+        f"SDL-{device}/{trigger}",
+        f"pad{primary_pad}/{action.lower()}",
+        f"pad{secondary_pad}/square",
+    ):
+        assert fragment in str(exc.value)
+    assert not destination.parent.exists()
+
+
+def test_coop_distinguishes_left_and_right_triggers_on_one_sdl_index(source, tmp_path):
+    game = source / "gamesettings/SCUS-97472_C19A374E.ini"
+    game.write_text(
+        "[Pad1]\nL2 = SDL-0/+LeftTrigger\n"
+        "[Pad2]\nType = DualShock2\nR2 = SDL-00/+RightTrigger\n"
+    )
+    prepare_profile(
+        source,
+        tmp_path / "private",
+        copy_source_settings=False,
+        dry_run=True,
+        **_COOP_OPTIONS,
+    )
+
+
+@pytest.mark.parametrize("action", ["Pressure", "Analog"])
+def test_coop_modifier_or_mode_toggle_alone_does_not_qualify(source, tmp_path, action):
+    game = source / "gamesettings/SCUS-97472_C19A374E.ini"
+    settings = f"[Pad2]\nType = DualShock2\n{action} = Keyboard/J\n"
+    game.write_text(settings)
+    destination = tmp_path / "absent" / "private"
+    prepare_profile(source, destination, dry_run=True, **_REVISION)
+    with pytest.raises(ProfileError, match="require a supported direct input on pad2"):
+        prepare_profile(source, destination, **_COOP_OPTIONS)
+    assert not destination.parent.exists()
+    # A direct action on the same key still qualifies even when the modifier
+    # or toggle was the first action indexed for that input.
+    game.write_text(settings + "Cross = Keyboard/J\n")
+    prepare_profile(source, destination, dry_run=True, **_COOP_OPTIONS)
+
+
+@pytest.mark.parametrize("action", ["Pressure", "Analog"])
+@pytest.mark.parametrize("modifier_pad", [1, 2])
+def test_coop_counts_pressure_and_mode_toggle_for_overlap(
+    source, tmp_path, action, modifier_pad
+):
+    direct_pad = 3 - modifier_pad
+    game = source / "gamesettings/SCUS-97472_C19A374E.ini"
+    game.write_text(
+        f"[Pad{direct_pad}]\nType = DualShock2\nCross = SDL-0/+LeftTrigger\n"
+        f"[Pad{modifier_pad}]\nType = DualShock2\nCross =\n"
+        f"{action} = Keyboard/J\n{action} = SDL-00/+LeftTrigger\n"
+    )
+    destination = tmp_path / "absent" / "private"
+    with pytest.raises(ProfileError, match="Co-op binding overlap") as exc:
+        prepare_profile(source, destination, **_COOP_OPTIONS)
+    for fragment in (
+        "SDL-0/+LeftTrigger",
+        f"pad{modifier_pad}/{action.lower()}",
+        f"pad{direct_pad}/cross",
+    ):
+        assert fragment in str(exc.value)
+    assert not destination.parent.exists()
