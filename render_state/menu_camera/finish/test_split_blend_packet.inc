@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "split_blend_packet.h"
 #include "blend_extra_restore.h"
+#include "split_blend_group.h"
 #include <stddef.h>
 
 static uint64_t blend_get_word(const uint8_t *bytes)
@@ -196,6 +197,33 @@ static int blend_test_opt_in(const CopiedSplit *candidate, const ViewHistory *hi
                                                 live, target, prior, &out->clean);
 }
 
+static BlendExtraShadow blend_test_shadow(unsigned context)
+{
+    return (BlendExtraShadow){
+        .effective_tex0 = (UINT64_C(2) << 51) | (UINT64_C(5) << 26) | UINT64_C(0x10100),
+        .tex1 = 0x200, .clamp = 5, .fba = 1, .pabe = 1, .dthe = 1, .scanmsk = 2,
+        .test = 0x30000, .alpha = 0x44, .colclamp = 1,
+        .effective_prim = context == 1 ? 0x256 : 0x56,
+        .rgbaq = (context == 1 ? UINT64_C(0x3fc00000) : UINT64_C(0x40200000)) << 32 | 0x10203040u,
+        .prmodecont = 0, .context = context,
+    };
+}
+
+static void blend_check_extra_words(const uint8_t *bytes, const BlendExtraShadow *shadow)
+{
+    const unsigned bank = shadow->context - 1;
+    const uint64_t address[] = {
+        0x06 + bank, 0x14 + bank, 0x08 + bank, 0x4a + bank, 0x49, 0x45, 0x22,
+        0x47 + bank, 0x42 + bank, 0x46, 0x00, 0x01, 0x1a,
+    };
+    const uint64_t data[] = {
+        shadow->effective_tex0, shadow->tex1, shadow->clamp, shadow->fba, shadow->pabe,
+        shadow->dthe, shadow->scanmsk, shadow->test, shadow->alpha, shadow->colclamp,
+        shadow->effective_prim, shadow->rgbaq, shadow->prmodecont,
+    };
+    check_words(bytes, address, data, 13);
+}
+
 static void blend_test_extra_restore(const uint8_t *packet, unsigned size, unsigned context)
 {
     const unsigned bank = context - 1;
@@ -207,28 +235,12 @@ static void blend_test_extra_restore(const uint8_t *packet, unsigned size, unsig
     }
     assert(live_tex1 == 1 && live_ac == 1); /* Blend leaves MTBA=0 and AC=1. */
 
-    const BlendExtraShadow shadow = {
-        .effective_tex0 = (UINT64_C(2) << 51) | (UINT64_C(5) << 26) | UINT64_C(0x10100),
-        .tex1 = 0x200, .clamp = 5, .fba = 1, .pabe = 1, .dthe = 1, .scanmsk = 2,
-        .test = 0x30000, .alpha = 0x44, .colclamp = 1,
-        .effective_prim = context == 1 ? 0x256 : 0x56,
-        .rgbaq = (context == 1 ? UINT64_C(0x3fc00000) : UINT64_C(0x40200000)) << 32 | 0x10203040u,
-        .prmodecont = 0, .context = context,
-    };
-    const uint64_t address[] = {
-        0x06 + bank, 0x14 + bank, 0x08 + bank, 0x4a + bank, 0x49, 0x45, 0x22,
-        0x47 + bank, 0x42 + bank, 0x46, 0x00, 0x01, 0x1a,
-    };
-    const uint64_t data[] = {
-        shadow.effective_tex0, shadow.tex1, shadow.clamp, shadow.fba, shadow.pabe, shadow.dthe,
-        shadow.scanmsk, shadow.test, shadow.alpha, shadow.colclamp, shadow.effective_prim,
-        shadow.rgbaq, shadow.prmodecont,
-    };
+    const BlendExtraShadow shadow = blend_test_shadow(context);
     _Alignas(16) uint8_t output[15 * 16], untouched[sizeof output];
     memset(untouched, 0xa5, sizeof untouched);
     memcpy(output, untouched, sizeof output);
     assert(blend_extra_restore(output + 16, 14, context, &shadow) == 13);
-    check_words(output + 16, address, data, 13);
+    blend_check_extra_words(output + 16, &shadow);
     assert(memcmp(output, untouched, 16) == 0);
     assert(memcmp(output + 14 * 16, untouched + 14 * 16, 16) == 0);
 
@@ -266,6 +278,76 @@ static void blend_test_extra_restore(const uint8_t *packet, unsigned size, unsig
     assert(memcmp(&overlap, original, sizeof overlap) == 0);
 }
 
+static void blend_group_guard(const uint8_t *bytes, unsigned size)
+{
+    for (unsigned i = 0; i < size; ++i) assert(bytes[i] == 0xa5);
+}
+
+static void blend_test_group(const CopiedSplit *candidate, const ViewHistory *history,
+                             const LateHudFrame *frame, const LateHudView *view, unsigned previous,
+                             const CsReadProof *live, const SplitBlendTargetProof *target,
+                             const SplitBlendPriorProof *prior, const uint8_t *legacy, unsigned size)
+{
+    const unsigned bank = target->context - 1;
+    const unsigned total = prior->contents == SPLIT_BLEND_PRIOR_NO_OVERLAYS ? 46 : 60;
+    const SplitBlendSaved saved = {
+        .frame = *frame, .view = view->view, .actor = view->actor, .dc = view->dc,
+        .extra = blend_test_shadow(target->context),
+        .frame_word = UINT64_C(0x55aa00ff00200060), /* Canonical CT32, FBW=32. */
+        .zbuf = UINT64_C(0x100000180), .xyoffset = UINT64_C(0x443300001188),
+        .scissor = UINT64_C(0x00c8000b01e00009),
+    };
+    struct {
+        _Alignas(16) uint8_t before[16];
+        SplitBlendGroup group;
+        uint8_t after[16];
+    } guarded;
+    uint8_t snapshot[sizeof guarded];
+    const uint8_t *bytes = (const uint8_t *)&guarded.group.packet;
+    enum { VALID, WIDTH_33, BAD_Z32, STALE_PRIOR, UNKNOWN_OVERLAYS, SHORT, BAD_Q };
+    for (unsigned test = VALID; test <= BAD_Q; ++test) {
+        SplitBlendSaved state = saved;
+        SplitBlendPriorProof contents = *prior;
+        const unsigned capacity = total - (test == SHORT);
+        switch (test) {
+        case WIDTH_33: state.frame_word += UINT64_C(0x10000); break;
+        case BAD_Z32: state.zbuf |= UINT64_C(0x30) << 24; break;
+        case STALE_PRIOR: --contents.frame.frame_id; break;
+        case UNKNOWN_OVERLAYS: contents.contents = SPLIT_BLEND_PRIOR_UNKNOWN; break;
+        case BAD_Q: state.extra.rgbaq &= UINT64_C(0xffffffff); break;
+        }
+        memset(&guarded, 0xa5, sizeof guarded);
+        guarded.group.attempted = 0;
+        const unsigned taken = split_blend_group_build(candidate, history, frame, view, previous,
+                                                        live, target, &contents, &state,
+                                                        &guarded.group, capacity);
+        assert(guarded.group.attempted == 1);
+        if (test == VALID) {
+            assert(taken == total);
+            assert(blend_get_word(bytes) == (UINT64_C(0x1000000000008000) | (total - 1)));
+            assert(blend_get_word(bytes + 8) == 0x0e);
+            assert(memcmp(bytes + 16, legacy + 16, size - 16) == 0);
+            blend_check_extra_words(bytes + size, &saved.extra);
+            const uint64_t address[] = {0x4c + bank, 0x4e + bank, 0x18 + bank, 0x40 + bank};
+            const uint64_t data[] = {saved.frame_word, saved.zbuf, saved.xyoffset, saved.scissor};
+            check_words(bytes + size + 13 * 16, address, data, 4);
+            blend_group_guard(bytes + total * 16, sizeof guarded.group.packet - total * 16);
+        } else {
+            assert(!taken && !blend_get_word(bytes) && !blend_get_word(bytes + 8));
+            /* Bad Q alone must reach the inner builder without exposing its tag. */
+            const unsigned written = test == BAD_Q ? size : 16;
+            if (test == BAD_Q) assert(memcmp(bytes + 16, legacy + 16, size - 16) == 0);
+            blend_group_guard(bytes + written, sizeof guarded.group.packet - written);
+        }
+        blend_group_guard(guarded.before, sizeof guarded.before);
+        blend_group_guard(guarded.after, sizeof guarded.after);
+        memcpy(snapshot, &guarded, sizeof snapshot);
+        assert(!split_blend_group_build(candidate, history, frame, view, previous, live, target,
+                                         prior, &saved, &guarded.group, total));
+        assert(memcmp(snapshot, &guarded, sizeof snapshot) == 0);
+    }
+}
+
 static void blend_test_contexts(const CopiedSplit *candidate, const ViewHistory *history,
                                const LateHudFrame *frame, const LateHudView *view, unsigned previous,
                                const CsReadProof *live, const SplitBlendTargetProof *good,
@@ -281,6 +363,7 @@ static void blend_test_contexts(const CopiedSplit *candidate, const ViewHistory 
     assert(blend_test_opt_in(candidate, history, frame, view, previous, live, &target, prior, protect_hud, &out));
     assert(memcmp(&out, legacy, size) == 0);
     blend_test_extra_restore(legacy, size, 1);
+    blend_test_group(candidate, history, frame, view, previous, live, &target, prior, legacy, size);
 
     target.context = 2;
     blend_prior_refused(candidate, history, frame, view, previous, live, &target, prior, protect_hud);
@@ -299,6 +382,7 @@ static void blend_test_contexts(const CopiedSplit *candidate, const ViewHistory 
     }
     assert(banked == (protect_hud ? 19u : 13u) && prim == 1);
     blend_test_extra_restore(bytes, size, 2);
+    blend_test_group(candidate, history, frame, view, previous, live, &target, prior, bytes, size);
 
     /* Reject without touching any byte, on the same genuine in-draw path. */
     enum { BAD_CONTEXT, MISSING_RIGHT, STALE_TARGET, WRONG_CONTENTS };

@@ -199,6 +199,26 @@ retention and visibility through the last read. Start later draws with a
 fresh nonempty tag and fresh position, UV or STQ, and vertex attributes.
 These numerical words do not establish hidden or live graphics state.
 
+#### Optional complete blend group
+
+`split_blend_group_build` is a separate option that packages the original
+clean or HUD-protected blend, the extra state restore, and FRAME, ZBUF,
+XYOFFSET, and SCISSOR restoration under one tag. Independently verify
+the live blend target, context, and effective saved state, along with
+copied-image visibility, compatibility, and rights through the last read.
+Do not infer these from the scene or HUD; unknown prior overlays skip
+the blend. Supply canonical legal CT32/Z32 wire words: FRAME FBW is
+1–32 and the Z32 format nibble is 0, not PCSX2's internal `0x30`.
+
+Use the full aligned group storage even with a smaller permitted
+capacity. Allow one serialized attempt per view at an empty primitive
+boundary, with no competing access. Keep it private until validated
+and retain it through the last reader. Use the exact positive length
+once, then supply a fresh nonempty tag and vertex fields for later draws.
+A refusal before issue skips only the optional effect; uncertain work
+holds the whole pass without retry. `vh_slots_next` retains the sole
+submission. These encoders issue nothing and prove no live or hidden state.
+
 ### Optional consecutive-pause pair
 
 Link `fullscreen_pair.c` and `paused_history.c` for the optional paused
