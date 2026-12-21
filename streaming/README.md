@@ -136,6 +136,38 @@ Approval does not reserve capacity or authorize resource release. The caller
 must maintain any external authority across suspension and reconcile it after
 a fault; the provider cannot roll back earlier batches.
 
+### Optional checked tile admission
+
+Use `sp_submit_checked_tiles` and `sp_fallback_checked_tiles` on every dispatch
+route that needs this guard. Whole-plan admission still runs once for a
+nonempty plan. Each exact prepared tile then gets a separate synchronous,
+read-only decision before any scope or batch nonce is published. Borrow the
+tile only for that call; do not yield, mutate provider inputs, or reenter.
+Only `1` confirms fresh authority. `0` (or no tile callback) defers before
+any work on that tile; any other result faults. The caller must protect
+actual work, including across suspension. The existing batch callback's
+result and boundary verification rules are unchanged, including on the
+last return.
+
+With no dispatched tiles, a deferral is ordinary admission denial. With a
+verified prefix, `admission_denied` is `SP_ADMISSION_PARTIAL`. All records
+are held, verified keep history remains available to accumulate further
+explicit samples, and begin and all dispatch routes are blocked. The old
+plan has no continuation. On the serialized owner, after independently
+accounting for the whole issued prefix, call `sp_reconcile_partial` with
+the exact iteration, last returned batch sequence, and `accounted = 1`.
+The veto sees these IDs; they also remain in `iteration` and `batch_sequence`
+after dispatch returns. They identify the stop only within the initialized
+provider lifetime. Never retain them across reset or storage reuse.
+
+Reconciliation changes the state to `SP_ADMISSION_RECONCILED` without
+releasing the hold. Only a successful `sp_begin` clears it and expires
+that iteration's history. Use a newly sampled plan, current native
+state and fresh plan and tile decisions for subsequent opted-in dispatch;
+do not replay the prefix or infer rollback. An unknown or failed batch or
+failed return verification remains a sticky fault and cannot use this
+reconciliation path. None of these outcomes authorizes resource release.
+
 Still required for live integration:
 
 1. Verified map/descriptor adapters, actor generation and position snapshots,

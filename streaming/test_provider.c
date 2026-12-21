@@ -874,6 +874,161 @@ static void batch_return_keeps(void)
     }
 }
 
+static const sp_batch_args deferral_args = {COORDS, 1, 10, 10, 1, 1, 10, 10, 10, 10};
+static struct {
+    unsigned credits, gates, move_after_first, fail_at, lose_sample_at;
+    int change_owner;
+} tile_run;
+
+static int decide_tile(void *u, const su_tile *tile, uint32_t iteration, uint32_t last)
+{
+    assert(u == &decision && decision.calls == 1 && iteration == p.iteration);
+    assert(p.busy && !p.scope_active && !p.active_batch && !p.active_iteration);
+    assert(last == (batch_calls == decision.base_batches ? 0 : p.batch_sequence));
+    assert(p.batch_sequence == batch_calls && !memcmp(&p.plan, &decision.approved, sizeof p.plan));
+    assert(tile == &p.tile && tile->count && tile->width <= 16 && tile->height <= 16);
+    for (uint32_t i = 0; i < tile->count; ++i) {
+        const uint32_t x = (uint32_t)tile->coords[i].x, z = (uint32_t)tile->coords[i].z;
+        assert(p.native_coords[i].word[0] == x && p.native_coords[i].word[1] == z);
+        assert(decision.approved.desired[cell(x, z)] == 0);
+    }
+    ++tile_run.gates;
+    if (tile_run.change_owner) current_execution = OTHER_EXECUTION;
+    return tile_run.credits != 0;
+}
+
+static uint32_t deferral_batch(const sp_batch_args *args)
+{
+    assert(tile_run.credits);
+    --tile_run.credits; /* Spend the synthetic reserve independently of the plan. */
+    assert(verified_batch(args) == 1);
+    if (tile_run.move_after_first && batch_calls == 1) position(P2 + 0xa0, 47.25f, 41.25f);
+    if (tile_run.lose_sample_at == batch_calls) bad_read = P2 + 0xa0;
+    return tile_run.fail_at != batch_calls;
+}
+
+static void guarded(int fallback, sp_admit_tile tile)
+{
+    if (fallback) sp_fallback_checked_tiles(&p, decide_plan, tile, &decision);
+    else sp_submit_checked_tiles(&p, &deferral_args, decide_plan, tile, &decision);
+}
+
+static void deferral_setup(int fallback, unsigned credits)
+{
+    sp_config c = setup();
+    c.batch = deferral_batch;
+    assert(sp_init(&p, &c));
+    memset(&tile_run, 0, sizeof tile_run);
+    tile_run.credits = credits;
+    put(COORDS, 10); put(COORDS + 4, 10);
+    put(S - 0x28, 0);
+    position(GC + 0x340, 10.25f, 10.25f);
+    position(P2 + 0xa0, 51.25f, 43.25f);
+    sp_begin(&p); sp_refresh_keep(&p);
+    position(P2 + 0xa0, 32.25f, 32.25f);
+    sp_refresh_keep(&p);
+    expected_decision(fallback ? 8 : 5, 1); /* Five tiles; one or four cells in the first. */
+}
+
+static void check_held_routes(unsigned state, unsigned prefix)
+{
+    const unsigned iteration = p.iteration, gates = tile_run.gates, plans = decision.calls;
+    assert(p.admission_denied == state && !p.submitted && p.fault == SP_OK);
+    sp_refresh_keep(&p);
+    assert(sp_keep_record(&p, UINT32_MAX) == 1);
+    guarded(0, decide_tile); guarded(1, decide_tile);
+    checked(0, &deferral_args, decide_plan); checked(1, &deferral_args, decide_plan);
+    sp_submit(&p, &deferral_args); sp_fallback(&p);
+    assert(p.iteration == iteration && p.admission_denied == state && p.fault == SP_OK &&
+           !p.submitted && batch_calls == prefix && p.batch_sequence == prefix &&
+           tile_run.gates == gates && decision.calls == plans && !notices);
+}
+
+static void defer_checked_tiles(int fallback, unsigned prefix)
+{
+    deferral_setup(fallback, prefix);
+    tile_run.move_after_first = prefix == 4; /* Separate return-only sample on final veto. */
+    guarded(fallback, decide_tile);
+    const unsigned state = prefix ? SP_ADMISSION_PARTIAL : SP_ADMISSION_DENIED;
+    assert(p.admission_denied == state && !p.submitted && p.fault == SP_OK && !notices &&
+           !p.busy && !p.scope_active && !p.active_batch && !p.active_iteration);
+    const unsigned issued = prefix ? (fallback ? 4 : 1) + prefix - 1 : 0;
+    assert(batch_calls == prefix && p.batch_sequence == prefix && submitted_cells == issued &&
+           p.keep_stale == (prefix != 0) && tile_run.gates == prefix + 1 && decision.calls == 1);
+    assert(!decision.approved.keep_p2[cell(51, 43)] && p.prior_keep_p2[cell(51, 43)] == SU_KEEP_BOTH);
+    assert(p.prior_keep_p2[cell(32, 32)] == SU_KEEP_BOTH);
+    if (prefix == 4) assert(p.prior_keep_p2[cell(47, 41)] == SU_KEEP_BOTH);
+
+    position(P2 + 0xa0, 49.25f, 39.25f);
+    tile_run.credits = 5; /* The reserve returning does not clear the stop. */
+    check_held_routes(state, prefix);
+    if (prefix == 4) assert(p.plan.keep_p2[cell(47, 41)] == SU_KEEP_BOTH);
+    if (prefix) {
+        sp_begin(&p);
+        assert(p.iteration == 1 && p.admission_denied == SP_ADMISSION_PARTIAL);
+        assert(!sp_reconcile_partial(&p, 1, prefix, 0) &&
+               !sp_reconcile_partial(&p, 1, prefix, 2) &&
+               !sp_reconcile_partial(&p, 0, prefix, 1) &&
+               !sp_reconcile_partial(&p, 1, prefix + 1, 1));
+        assert(sp_reconcile_partial(&p, 1, prefix, 1));
+        assert(!sp_reconcile_partial(&p, 1, prefix, 1)); /* Receipt is single-use. */
+        check_held_routes(SP_ADMISSION_RECONCILED, prefix);
+    } else {
+        assert(!sp_reconcile_partial(&p, 1, 0, 1));
+    }
+    sp_begin(&p);
+    assert(p.iteration == 2 && !p.admission_denied && !p.prior_keep_valid);
+    assert(!sp_reconcile_partial(&p, 1, prefix, 1));
+    expected_decision(fallback ? 8 : 5, 1);
+    tile_run.gates = 0;
+    guarded(fallback, decide_tile);
+    assert(p.submitted && p.fault == SP_OK && tile_run.gates == 2 && decision.calls == 1 &&
+           batch_calls == prefix + 2 && decision.approved.desired[cell(49, 39)] == 0 &&
+           decision.approved.desired[cell(32, 32)] == SU_NONE);
+    assert(submitted_cells == issued + (prefix ? 4 : fallback ? 8 : 5));
+}
+
+static void checked_tiles_other_paths(int fallback)
+{
+    for (unsigned scenario = 0; scenario < 6; ++scenario) {
+        deferral_setup(fallback, 5);
+        if (scenario == 0) tile_run.fail_at = 5;
+        if (scenario == 1) tile_run.lose_sample_at = 5;
+        if (scenario == 2) tile_run.change_owner = 1;
+        if (scenario == 3) decision.answer = 0; /* Whole-plan veto still precedes tile admission. */
+        if (scenario == 5) { /* No candidate on either route with zero radii. */
+            const sp_batch_args empty = {COORDS, 0, 10, 10, 1, 1, 10, 10, 10, 10};
+            put(S - 0x2c, 0);
+            if (fallback) guarded(1, decide_tile);
+            else sp_submit_checked_tiles(&p, &empty, decide_plan, decide_tile, &decision);
+        } else {
+            guarded(fallback, scenario == 4 ? NULL : decide_tile);
+        }
+        if (scenario <= 2) {
+            const sp_fault wanted[] = {SP_BATCH, SP_READ, SP_EXECUTION};
+            assert(p.fault == wanted[scenario] && batch_calls == (scenario == 2 ? 0u : 5u) &&
+                   !p.admission_denied && !p.submitted && notices == 1);
+            assert(!sp_reconcile_partial(&p, 1, batch_calls, 1));
+            sp_refresh_keep(&p); sp_begin(&p);
+            assert(p.iteration == 1 && p.fault == wanted[scenario] && sp_keep_record(&p, UINT32_MAX));
+        } else {
+            assert(p.fault == SP_OK && !batch_calls && !tile_run.gates &&
+                   decision.calls == (scenario == 5 ? 0u : 1u));
+            assert(p.submitted == (scenario == 5) && p.admission_denied ==
+                   (scenario == 5 ? SP_ADMISSION_OPEN : SP_ADMISSION_DENIED));
+        }
+    }
+
+    deferral_setup(fallback, 5);
+    guarded(fallback, decide_tile);
+    assert(p.fault == SP_OK && p.submitted && p.keep_stale && batch_calls == 5 && tile_run.gates == 5);
+    const unsigned work = submitted_cells;
+    sp_refresh_keep(&p);
+    guarded(fallback, decide_tile);
+    assert(p.fault == SP_OK && !p.keep_stale && !p.admission_denied && decision.calls == 1 &&
+           batch_calls == 5 && submitted_cells == work);
+}
+
 int main(void)
 {
     basic(); union_and_explicit(); modes_and_radii(); fallback_arguments_and_state5();
@@ -891,6 +1046,10 @@ int main(void)
         refused(fallback, decide_plan, -1);
         refused(fallback, decide_plan, 2);
         refused(fallback, NULL, 1);
+        defer_checked_tiles(fallback, 0);
+        defer_checked_tiles(fallback, 1);
+        defer_checked_tiles(fallback, 4);
+        checked_tiles_other_paths(fallback);
     }
     solo_empty_and_next_iteration();
     callback_and_batch_failures();

@@ -254,6 +254,7 @@ void sp_begin(void *ctx)
     sp_map_header h;
     uint32_t i;
     if (!enter(p)) return;
+    if (p->admission_denied == SP_ADMISSION_PARTIAL) goto done;
     if (p->iteration == UINT32_MAX) { fault(p, SP_GENERATION); goto done; }
     if (p->snapshot_valid && !same_refs(p)) goto done;
     if (!header(p, &h)) goto done;
@@ -270,11 +271,22 @@ void sp_begin(void *ctx)
         if (!coordinates(p, p->position[i], &p->actors[i])) goto done;
     }
     if (same_refs(p)) {
-        p->admission_denied = 0;
+        p->admission_denied = SP_ADMISSION_OPEN;
         p->snapshot_valid = 1;
     }
 done:
     p->busy = 0;
+}
+
+int sp_reconcile_partial(void *ctx, uint32_t iteration, uint32_t last_returned, uint32_t accounted)
+{
+    sp_provider *p = (sp_provider *)ctx;
+    if (!enter(p)) return 0;
+    const int exact = p->admission_denied == SP_ADMISSION_PARTIAL && accounted == 1 &&
+                      iteration == p->iteration && last_returned == p->batch_sequence;
+    if (exact) p->admission_denied = SP_ADMISSION_RECONCILED;
+    p->busy = 0;
+    return exact;
 }
 
 static int cell_view(sp_provider *p, const sp_map_header *h, uint32_t index, su_cell *c)
@@ -457,7 +469,14 @@ static void remember_keep(sp_provider *p, int expose)
     }
 }
 
-static void submit_plan(sp_provider *p)
+typedef struct {
+    sp_admit_plan decide;
+    void *user;
+    sp_admit_tile tile;
+    int require_tile;
+} sp_admission;
+
+static void submit_plan(sp_provider *p, const sp_admission *admission)
 {
     su_tile_iterator it;
     int tile_result;
@@ -481,6 +500,18 @@ static void submit_plan(sp_provider *p)
         args.width = p->tile.width; args.height = p->tile.height;
         args.rounded_x = (uint32_t)p->actors[0].rounded_x; args.rounded_z = (uint32_t)p->actors[0].rounded_z;
         args.containing_x = (uint32_t)p->actors[0].containing_x; args.containing_z = (uint32_t)p->actors[0].containing_z;
+        if (admission && admission->require_tile) {
+            /* Any earlier issued tile has already passed return verification. */
+            const uint32_t last = p->keep_stale ? p->batch_sequence : 0;
+            const int allow = admission->tile ?
+                admission->tile(admission->user, &p->tile, p->iteration, last) : 0;
+            if (p->fault != SP_OK || !plan_epoch(p)) return;
+            if (allow != 1) {
+                if (allow != 0) fault(p, SP_BATCH);
+                else p->admission_denied = last ? SP_ADMISSION_PARTIAL : SP_ADMISSION_DENIED;
+                return;
+            }
+        }
         /* The first tile contributes its plan without changing the plan the
          * admission callback saw. Earlier explicit samples may already exist. */
         if (!p->keep_stale) remember_keep(p, 0);
@@ -499,11 +530,6 @@ static void submit_plan(sp_provider *p)
     p->submitted = 1;
 }
 
-typedef struct {
-    sp_admit_plan decide;
-    void *user;
-} sp_admission;
-
 static void dispatch(void *ctx, const sp_batch_args *args, int require_args,
                      const sp_admission *admission)
 {
@@ -517,12 +543,12 @@ static void dispatch(void *ctx, const sp_batch_args *args, int require_args,
             if (!admission->decide ||
                 admission->decide(admission->user, &p->plan, p->iteration,
                                   p->config.width, p->config.height) != 1) {
-                p->admission_denied = 1;
+                p->admission_denied = SP_ADMISSION_DENIED;
                 goto done;
             }
             if (p->fault != SP_OK) goto done;
         }
-        submit_plan(p); /* Revalidates the owner and plan epoch before the first tile call. */
+        submit_plan(p, admission);
     }
 done:
     clear_scope(p); p->busy = 0;
@@ -532,7 +558,14 @@ void sp_submit(void *ctx, const sp_batch_args *args) { dispatch(ctx, args, 1, 0)
 
 void sp_submit_checked(void *ctx, const sp_batch_args *args, sp_admit_plan decide, void *user)
 {
-    const sp_admission admission = {decide, user};
+    const sp_admission admission = {decide, user, 0, 0};
+    dispatch(ctx, args, 1, &admission);
+}
+
+void sp_submit_checked_tiles(void *ctx, const sp_batch_args *args, sp_admit_plan decide,
+                             sp_admit_tile tile, void *user)
+{
+    const sp_admission admission = {decide, user, tile, 1};
     dispatch(ctx, args, 1, &admission);
 }
 
@@ -629,7 +662,13 @@ void sp_fallback(void *ctx) { dispatch(ctx, 0, 0, 0); }
 
 void sp_fallback_checked(void *ctx, sp_admit_plan decide, void *user)
 {
-    const sp_admission admission = {decide, user};
+    const sp_admission admission = {decide, user, 0, 0};
+    dispatch(ctx, 0, 0, &admission);
+}
+
+void sp_fallback_checked_tiles(void *ctx, sp_admit_plan decide, sp_admit_tile tile, void *user)
+{
+    const sp_admission admission = {decide, user, tile, 1};
     dispatch(ctx, 0, 0, &admission);
 }
 
