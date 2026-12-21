@@ -69,6 +69,17 @@ MenuFinishStatus vh_slots_begin(ViewHistory *, MenuFinishSlots *, MenuFinishStat
                                 uint64_t frame_id, uint32_t camera, uint32_t fade_skipped,
                                 const MenuFinishCallbacks *, const MenuEarlyCopy *,
                                 MenuSlotOwner, VhStillBound);
+#ifdef MENU_FINISH_HAS_CHECKED_HUD_SLOTS
+/* In a build with checked HUD, use the same history and slot lifecycle with
+ * menu_finish_slots_begin_checked_hud. The two required records are used
+ * only within begin and its drains. Withhold both groups until the owned
+ * SUBMIT slot; a refused drain grants no continuation or history promotion. */
+MenuFinishStatus vh_slots_begin_checked_hud(
+    ViewHistory *, MenuFinishSlots *, MenuFinishState *, uint64_t frame_id, uint32_t camera,
+    uint32_t fade_skipped, const MenuFinishCallbacks *, const MenuEarlyCopy *,
+    MenuSlotOwner, VhStillBound, LateHudAttempt attempts[VH_VIEWS]);
+#endif
+
 MenuFinishStatus vh_slots_next(ViewHistory *, uint64_t frame_id, MenuFinishSlot);
 int vh_slots_abandon(ViewHistory *, uint64_t frame_id);
 

@@ -97,6 +97,15 @@ it. Frame adjacency and unchanged bindings are required on the next use.
 This helper neither owns the sample payload nor establishes native
 continuity or pixel history.
 
+When the scheduler advertises `MENU_FINISH_HAS_CHECKED_HUD_SLOTS`, callers
+can opt into `vh_slots_begin_checked_hud` with two disjoint caller-owned
+attempt records. Use each record in its verified HUD drain; begin borrows
+the records only through those drains, and an initial `NOT_READY` leaves
+them untouched. Keep both packets private through the owned SUBMIT slot and
+retain storage through the last reader. A refused drain grants no fallback,
+continuation, or history promotion. Continue accepted passes with
+`vh_slots_next` under the same ownership and acknowledgment rules.
+
 ### Optional copied split image
 
 Only a verified earlier copy can supply N's displayed image before N+1's

@@ -116,20 +116,37 @@ MenuFinishStatus vh_finish_frame(ViewHistory *h, MenuFinishState *finish, uint64
                                 menu_finish_frame(finish, frame_id, camera, fade_skipped, calls));
 }
 
-MenuFinishStatus vh_slots_begin(ViewHistory *h, MenuFinishSlots *slots, MenuFinishState *finish,
-                                uint64_t frame_id, uint32_t camera, uint32_t fade_skipped,
-                                const MenuFinishCallbacks *calls, const MenuEarlyCopy *early,
-                                MenuSlotOwner owns, VhStillBound still_bound)
+static MenuFinishStatus after_slots_begin(ViewHistory *h, MenuFinishSlots *slots,
+                                          MenuFinishStatus result)
 {
-    if (!start_history(h, finish, frame_id, calls, still_bound)) return MENU_FINISH_REFUSED;
-    const MenuFinishStatus result = menu_finish_slots_begin(slots, finish, frame_id, camera,
-                                                           fade_skipped, calls, early, owns);
     if (result != MENU_FINISH_MORE) return end_history(h, result);
     h->active.render_state = NULL; /* Do not carry the scene's live pointer into UI. */
     h->slots = slots;
     h->in_call = 0;
     return result;
 }
+
+MenuFinishStatus vh_slots_begin(ViewHistory *h, MenuFinishSlots *slots, MenuFinishState *finish,
+                                uint64_t frame_id, uint32_t camera, uint32_t fade_skipped,
+                                const MenuFinishCallbacks *calls, const MenuEarlyCopy *early,
+                                MenuSlotOwner owns, VhStillBound still_bound)
+{
+    if (!start_history(h, finish, frame_id, calls, still_bound)) return MENU_FINISH_REFUSED;
+    return after_slots_begin(h, slots, menu_finish_slots_begin(
+        slots, finish, frame_id, camera, fade_skipped, calls, early, owns));
+}
+
+#ifdef MENU_FINISH_HAS_CHECKED_HUD_SLOTS
+MenuFinishStatus vh_slots_begin_checked_hud(
+    ViewHistory *h, MenuFinishSlots *slots, MenuFinishState *finish, uint64_t frame_id,
+    uint32_t camera, uint32_t fade_skipped, const MenuFinishCallbacks *calls, const MenuEarlyCopy *early,
+    MenuSlotOwner owns, VhStillBound still_bound, LateHudAttempt attempts[VH_VIEWS])
+{
+    if (!attempts || !start_history(h, finish, frame_id, calls, still_bound)) return MENU_FINISH_REFUSED;
+    return after_slots_begin(h, slots, menu_finish_slots_begin_checked_hud(
+        slots, finish, frame_id, camera, fade_skipped, calls, early, owns, attempts));
+}
+#endif
 
 static int waiting(const ViewHistory *h, uint64_t frame_id)
 {

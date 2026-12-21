@@ -169,6 +169,11 @@ def test_menu_camera_freestanding_ee(tmp_path):
     assert sorted(line.split()[-1] for line in bank_imports.splitlines()) == [
         "rb_begin_frame", "rb_capture_p1", "rb_end_frame", "rb_restore_base", "rb_restore_p1",
     ], bank_imports
+    defined = subprocess.check_output([nm, "-g", "--defined-only", str(combined)], text=True)
+    symbols = {line.split()[-1] for line in defined.splitlines() if line.strip()}
+    assert ("menu_finish_slots_begin_checked_hud" in symbols) == (
+        "vh_slots_begin_checked_hud" in symbols
+    )
     for obj in (objects[0], objects[1], str(combined)):
         undefined = subprocess.check_output([nm, "-u", obj], text=True)
         assert not undefined.strip(), undefined
