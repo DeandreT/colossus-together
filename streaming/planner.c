@@ -54,12 +54,6 @@ static int square(const su_actor *a, uint32_t w, uint32_t h,
 static int enumerated(const su_actor *a, uint32_t w, uint32_t h,
                       int32_t x, int32_t z)
 {
-    uint32_t j;
-    if (a->explicit_coords) {
-        for (j = 0; j < a->coord_count; ++j)
-            if (a->coords[j].x == x && a->coords[j].z == z) return 1;
-        return 0;
-    }
     if (a->mode == 5 || (a->mode >= 1 && a->mode <= 3 && !a->extra))
         return listed(a, x, z);
     return square(a, w, h, x, z);
@@ -134,21 +128,30 @@ su_status su_plan(const su_input *in, su_workspace *w, su_output *out)
     uint32_t i, j, n, candidates = 0, desired = 0;
     su_status status = validate(in, w, out);
     if (status != SU_OK) return status;
+    const su_actor *p1 = &in->actors[0], *p2 = &in->actors[1];
+    const int enumerate_p1 = p1->active && !p1->explicit_coords;
     n = in->width * in->height;
     for (i = 0; i < SU_MAX_CELLS; ++i) {
         w->candidates[i] = 0;
         w->staged.desired[i] = SU_NONE;
         w->staged.keep_p2[i] = 0;
     }
+    if (p1->active && p1->explicit_coords) {
+        /* Validated coordinates fit the grid. Repeats set the same actor bit. */
+        for (i = 0; i < p1->coord_count; ++i) {
+            const su_coord *coord = &p1->coords[i];
+            w->candidates[(uint32_t)coord->z * in->width + (uint32_t)coord->x] = 1;
+        }
+    }
     for (i = 0; i < n; ++i) {
         int32_t x = (int32_t)(i % in->width), z = (int32_t)(i / in->width);
-        for (j = 0; j < 2; ++j)
-            if (in->actors[j].active && enumerated(&in->actors[j], in->width,
-                                                  in->height, x, z))
-                w->candidates[i] |= (uint8_t)(1u << j);
+        if (enumerate_p1 && enumerated(p1, in->width, in->height, x, z))
+            w->candidates[i] |= 1;
+        if (p2->active && enumerated(p2, in->width, in->height, x, z))
+            w->candidates[i] |= 2;
         if (w->candidates[i] && ++candidates > in->max_candidates)
             return SU_CAPACITY;
-        if (su_p2_keeps(&in->actors[1], &in->cells[i], x, z))
+        if (su_p2_keeps(p2, &in->cells[i], x, z))
             w->staged.keep_p2[i] = SU_KEEP_BOTH;
     }
     for (i = 0; i < n; ++i) {

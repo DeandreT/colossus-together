@@ -115,6 +115,12 @@ static void enumeration_and_keep(void)
     in.actors[0].coords = coords;
     assert(su_plan(&in, &work, &out) == SU_OK);
     assert(memcmp(&saved, &out, sizeof(out)) == 0);
+    /* Empty explicit input must not fall back to the ordinary square. */
+    in.actors[0].coords = NULL;
+    in.actors[0].coord_count = 0;
+    calls = 0;
+    assert(su_plan(&in, &work, &out) == SU_OK);
+    assert(out.candidate_count == 0 && out.desired_count == 0 && calls == 0);
 
     for (mode = 1; mode <= 3; ++mode) {
         in = setup();
