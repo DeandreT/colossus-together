@@ -66,7 +66,7 @@ static uint8_t *quadword(uint8_t *p, uint64_t data, uint64_t address)
     return p + 16;
 }
 
-static uint8_t *put_rect(uint8_t *p, uint32_t half_page, const CsFootprint *rect)
+static uint8_t *put_rect(uint8_t *p, uint32_t half_page, const CsFootprint *rect, unsigned bank)
 {
     const uint32_t window_row = rect->y0 < WINDOW_ROWS ? 0 : SECOND_WINDOW_ROW;
     const uint32_t page = half_page + window_row / PAGE_ROWS * PAGES_PER_ROW;
@@ -78,9 +78,9 @@ static uint8_t *put_rect(uint8_t *p, uint32_t half_page, const CsFootprint *rect
     const uint64_t clamp = 2u | (2u << 2) | (left << 4) | ((right - 1) << 14) |
                            (first_v << 24) | ((end_v - 1) << 34);
     const uint64_t scissor = left | ((right - 1) << 16) | (top << 32) | ((bottom - 1) << 48);
-    p = quadword(p, texture, GS_TEX0_1);
-    p = quadword(p, clamp, GS_CLAMP_1);
-    p = quadword(p, scissor, GS_SCISSOR_1);
+    p = quadword(p, texture, GS_TEX0_1 + bank);
+    p = quadword(p, clamp, GS_CLAMP_1 + bank);
+    p = quadword(p, scissor, GS_SCISSOR_1 + bank);
     p = quadword(p, (16u * left + QUARTER_TEXEL) | ((16u * first_v + QUARTER_TEXEL) << 16), GS_UV);
     p = quadword(p, (XY_ORIGIN + 16u * left) | ((XY_ORIGIN + 16u * top) << 16), GS_XYZ2);
     p = quadword(p, (16u * right + QUARTER_TEXEL) | ((16u * end_v + QUARTER_TEXEL) << 16), GS_UV);
@@ -96,7 +96,8 @@ static int prepare_blend(const CopiedSplit *candidate, const ViewHistory *histor
 {
     if (!frame || !view || !proof || !prior || !live ||
         view->view >= VH_VIEWS || view->origin != LATE_HUD_ORIGIN_LOCAL || !view->dc || (view->dc & 15u) ||
-        proof->ready != 1 || proof->context != 1 || proof->view != view->view || proof->dc != view->dc ||
+        proof->ready != 1 || (proof->context != 1 && proof->context != 2) ||
+        proof->view != view->view || proof->dc != view->dc ||
         proof->frame.frame_id != frame->frame_id || proof->frame.identity_gen != frame->identity_gen ||
         proof->frame.lifecycle_published != frame->lifecycle_published ||
         prior->contents != expected || prior->origin != LATE_HUD_ORIGIN_LOCAL ||
@@ -125,41 +126,42 @@ static int prepare_blend(const CopiedSplit *candidate, const ViewHistory *histor
 static void write_blend(uint8_t *out, const SplitBlendTargetProof *proof,
                         uint32_t half_page, const CsFootprint *rects, unsigned count)
 {
-    const unsigned v = proof->view;
+    const unsigned v = proof->view, bank = proof->context - 1u;
     /* CT32 frame writes spare alpha. The all-pass depth test uses masked Z32. */
     const uint64_t color = proof->color[v].page | ((uint64_t)PITCH_UNITS << 16) | (UINT64_C(255) << 56);
     const uint64_t depth = proof->depth[v].page | (UINT64_C(1) << 32);
     const uint64_t offset = XY_ORIGIN | ((uint64_t)XY_ORIGIN << 32);
     const uint64_t alpha = (UINT64_C(64) << 32) | (1u << 6) | (2u << 4) | (1u << 2);
-    const uint64_t prim = 6u | (1u << 4) | (1u << 6) | (1u << 8); /* Sprite, texture, blend, fixed UV. */
+    /* Sprite, texture, blend, fixed UV, selected context. */
+    const uint64_t prim = 6u | (1u << 4) | (1u << 6) | (1u << 8) | (bank << 9);
     const uint64_t rgbaq = (UINT64_C(0x3f800000) << 32) | UINT64_C(0x80808080);
 
     /* Normal-mode GIF: one packed A+D descriptor and EOP. */
     const unsigned writes = STATE_WRITES + count * RECTANGLE_WRITES;
     uint8_t *p = quadword(out, (UINT64_C(1) << 60) | (1u << 15) | writes, GIF_AD);
-    p = quadword(p, color, GS_FRAME_1);
-    p = quadword(p, depth, GS_ZBUF_1);
-    p = quadword(p, offset, GS_XYOFFSET_1);
-    p = quadword(p, (1u << 16) | (1u << 17), GS_TEST_1);
+    p = quadword(p, color, GS_FRAME_1 + bank);
+    p = quadword(p, depth, GS_ZBUF_1 + bank);
+    p = quadword(p, offset, GS_XYOFFSET_1 + bank);
+    p = quadword(p, (1u << 16) | (1u << 17), GS_TEST_1 + bank);
     p = quadword(p, 1, GS_PRMODECONT);
     p = quadword(p, 1, GS_COLCLAMP);
     p = quadword(p, 0, GS_PABE);
-    p = quadword(p, 0, GS_FBA_1);
+    p = quadword(p, 0, GS_FBA_1 + bank);
     p = quadword(p, 0, GS_DTHE);
     p = quadword(p, 0, GS_SCANMSK);
-    p = quadword(p, alpha, GS_ALPHA_1);
-    p = quadword(p, 1, GS_TEX1_1); /* Constant LOD zero, nearest, no mipmaps. */
+    p = quadword(p, alpha, GS_ALPHA_1 + bank);
+    p = quadword(p, 1, GS_TEX1_1 + bank); /* Constant LOD zero, nearest, no mipmaps. */
     p = quadword(p, prim, GS_PRIM);
     p = quadword(p, rgbaq, GS_RGBAQ);
     for (unsigned i = 0; i < count; ++i)
-        p = put_rect(p, half_page, &rects[i]);
+        p = put_rect(p, half_page, &rects[i], bank);
 }
 
-int split_blend_packet_build(const CopiedSplit *candidate, const ViewHistory *history,
-                             const LateHudFrame *frame, const LateHudView *view,
-                             unsigned previous, const CsReadProof *live,
-                             const SplitBlendTargetProof *proof, const SplitBlendPriorProof *prior,
-                             SplitBlendPacket *out)
+int split_blend_packet_build_for_context(const CopiedSplit *candidate, const ViewHistory *history,
+                                         const LateHudFrame *frame, const LateHudView *view,
+                                         unsigned previous, const CsReadProof *live,
+                                         const SplitBlendTargetProof *proof, const SplitBlendPriorProof *prior,
+                                         SplitBlendPacket *out)
 {
     const CsFootprint whole_view = {0, 0, WIDTH, HEIGHT};
     uint32_t half_page;
@@ -170,11 +172,11 @@ int split_blend_packet_build(const CopiedSplit *candidate, const ViewHistory *hi
     return 1;
 }
 
-int split_blend_hud_packet_build(const CopiedSplit *candidate, const ViewHistory *history,
-                                 const LateHudFrame *frame, const LateHudView *view,
-                                 unsigned previous, const CsReadProof *live,
-                                 const SplitBlendTargetProof *proof, const SplitBlendPriorProof *prior,
-                                 SplitBlendHudPacket *out)
+int split_blend_hud_packet_build_for_context(const CopiedSplit *candidate, const ViewHistory *history,
+                                             const LateHudFrame *frame, const LateHudView *view,
+                                             unsigned previous, const CsReadProof *live,
+                                             const SplitBlendTargetProof *proof, const SplitBlendPriorProof *prior,
+                                             SplitBlendHudPacket *out)
 {
     uint32_t half_page;
     if (!out || ((uintptr_t)out & 15u) ||
@@ -183,4 +185,24 @@ int split_blend_hud_packet_build(const CopiedSplit *candidate, const ViewHistory
         return 0;
     write_blend(out->bytes, proof, half_page, hud_rects, RECT_COUNT(hud_rects));
     return 1;
+}
+
+int split_blend_packet_build(const CopiedSplit *candidate, const ViewHistory *history,
+                             const LateHudFrame *frame, const LateHudView *view,
+                             unsigned previous, const CsReadProof *live,
+                             const SplitBlendTargetProof *proof, const SplitBlendPriorProof *prior,
+                             SplitBlendPacket *out)
+{
+    return proof && proof->context == 1 &&
+           split_blend_packet_build_for_context(candidate, history, frame, view, previous, live, proof, prior, out);
+}
+
+int split_blend_hud_packet_build(const CopiedSplit *candidate, const ViewHistory *history,
+                                 const LateHudFrame *frame, const LateHudView *view,
+                                 unsigned previous, const CsReadProof *live,
+                                 const SplitBlendTargetProof *proof, const SplitBlendPriorProof *prior,
+                                 SplitBlendHudPacket *out)
+{
+    return proof && proof->context == 1 &&
+           split_blend_hud_packet_build_for_context(candidate, history, frame, view, previous, live, proof, prior, out);
 }

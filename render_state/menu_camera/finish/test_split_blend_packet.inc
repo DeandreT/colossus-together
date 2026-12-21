@@ -177,6 +177,78 @@ static void blend_check_prior(const CopiedSplit *candidate, const ViewHistory *h
     }
 }
 
+typedef union {
+    SplitBlendPacket clean;
+    SplitBlendHudPacket protected;
+} BlendContextPacket;
+
+static int blend_test_opt_in(const CopiedSplit *candidate, const ViewHistory *history,
+                             const LateHudFrame *frame, const LateHudView *view, unsigned previous,
+                             const CsReadProof *live, const SplitBlendTargetProof *target,
+                             const SplitBlendPriorProof *prior, int protect_hud, BlendContextPacket *out)
+{
+    if (protect_hud)
+        return split_blend_hud_packet_build_for_context(candidate, history, frame, view, previous,
+                                                        live, target, prior, &out->protected);
+    return split_blend_packet_build_for_context(candidate, history, frame, view, previous,
+                                                live, target, prior, &out->clean);
+}
+
+static void blend_test_contexts(const CopiedSplit *candidate, const ViewHistory *history,
+                               const LateHudFrame *frame, const LateHudView *view, unsigned previous,
+                               const CsReadProof *live, const SplitBlendTargetProof *good,
+                               const SplitBlendPriorProof *prior, int protect_hud, const uint8_t *legacy)
+{
+    static const uint8_t context2[] = {
+        [0x06] = 0x07, [0x08] = 0x09, [0x14] = 0x15, [0x18] = 0x19, [0x40] = 0x41,
+        [0x42] = 0x43, [0x47] = 0x48, [0x4a] = 0x4b, [0x4c] = 0x4d, [0x4e] = 0x4f,
+    };
+    const unsigned size = protect_hud ? SPLIT_BLEND_HUD_PACKET_BYTES : SPLIT_BLEND_PACKET_BYTES;
+    BlendContextPacket out;
+    SplitBlendTargetProof target = *good;
+    assert(blend_test_opt_in(candidate, history, frame, view, previous, live, &target, prior, protect_hud, &out));
+    assert(memcmp(&out, legacy, size) == 0);
+
+    target.context = 2;
+    blend_prior_refused(candidate, history, frame, view, previous, live, &target, prior, protect_hud);
+    assert(blend_test_opt_in(candidate, history, frame, view, previous, live, &target, prior, protect_hud, &out));
+    const uint8_t *bytes = protect_hud ? out.protected.bytes : out.clean.bytes;
+    unsigned banked = 0, prim = 0;
+    for (unsigned offset = 0; offset < size; offset += 16) {
+        const uint64_t old_addr = blend_get_word(legacy + offset + 8);
+        const uint64_t old_data = blend_get_word(legacy + offset);
+        const uint64_t mapped = old_addr < sizeof context2 ? context2[old_addr] : 0;
+        const int primitive = offset && old_addr == 0;
+        banked += mapped != 0;
+        prim += primitive;
+        assert(blend_get_word(bytes + offset + 8) == (mapped ? mapped : old_addr));
+        assert(blend_get_word(bytes + offset) == (old_data ^ (primitive ? 0x200u : 0u)));
+    }
+    assert(banked == (protect_hud ? 19u : 13u) && prim == 1);
+
+    /* Reject without touching any byte, on the same genuine in-draw path. */
+    enum { BAD_CONTEXT, MISSING_RIGHT, STALE_TARGET, WRONG_CONTENTS };
+    for (unsigned fault = BAD_CONTEXT; fault <= WRONG_CONTENTS; ++fault) {
+        SplitBlendTargetProof bad = target;
+        CsReadProof fresh = *live;
+        SplitBlendPriorProof contents = *prior;
+        switch (fault) {
+        case BAD_CONTEXT: bad.context = 3; break;
+        case MISSING_RIGHT: fresh.rights &= ~CS_COMPATIBLE; break;
+        case STALE_TARGET: --bad.frame.frame_id; break;
+        case WRONG_CONTENTS:
+            contents.contents = protect_hud ? SPLIT_BLEND_PRIOR_NO_OVERLAYS : SPLIT_BLEND_PRIOR_LOCAL_HP_GRIP_ONLY;
+            break;
+        }
+        BlendContextPacket untouched;
+        memset(&untouched, 0xa5, sizeof untouched);
+        memset(&out, 0xa5, sizeof out);
+        assert(!blend_test_opt_in(candidate, history, frame, view, previous, &fresh, &bad,
+                                  &contents, protect_hud, &out));
+        assert(memcmp(&out, &untouched, sizeof out) == 0);
+    }
+}
+
 static void blend_cases_in_draw(const CopiedSplit *candidate, const ViewHistory *history,
                                  const LateHudFrame *frame, const LateHudView *view, unsigned previous,
                                  const CsReadProof *live, unsigned prior_page, int wanted, int protect_hud)
@@ -197,6 +269,7 @@ static void blend_cases_in_draw(const CopiedSplit *candidate, const ViewHistory 
         SplitBlendHudPacket packet;
         assert(split_blend_hud_packet_build(candidate, history, frame, view, previous, live, &good, &prior, &packet));
         blend_check_hud_words(&packet, good.color[v].page, good.depth[v].page, half_page, v);
+        blend_test_contexts(candidate, history, frame, view, previous, live, &good, &prior, 1, packet.bytes);
         blend_check_prior(candidate, history, frame, view, previous, live, &good, &prior, 1);
         for (unsigned right = CS_VISIBLE; right <= CS_COMPATIBLE; right <<= 1) {
             CsReadProof incompatible = *live;
@@ -209,6 +282,7 @@ static void blend_cases_in_draw(const CopiedSplit *candidate, const ViewHistory 
     SplitBlendPacket packet;
     assert(split_blend_packet_build(candidate, history, frame, view, previous, live, &good, &prior, &packet));
     blend_check_words(&packet, good.color[v].page, good.depth[v].page, half_page);
+    blend_test_contexts(candidate, history, frame, view, previous, live, &good, &prior, 0, packet.bytes);
     SplitBlendTargetProof proof = good;
     if (prior_page == 0) {
         /* The alternate Z32 span ends exactly at the VRAM ceiling. */

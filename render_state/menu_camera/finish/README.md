@@ -137,9 +137,11 @@ view, the builder needs the exact previous-slot result and fresh
 `CsReadProof`. The clean builder checks the whole view's footprint through
 `copied_split_view`; a cached region cannot stand in for that check.
 
-Independently observe the active LOCAL context-1 target for the same
-frame, view and DC. Supply both 56-page color spans (CT32 512×224,
-pitch 512) and both distinct 56-page masked Z32 spans. All four targets
+Independently verify the LOCAL blend target for the same frame, view
+and DC. The original builders accept context 1; the `_for_context`
+builders accept verified context 1 or 2. Do not infer the blend target
+from the scene, HUD context or player. Supply both 56-page color spans
+(CT32 512×224, pitch 512) and both distinct 56-page masked Z32 spans. All four targets
 must be mutually disjoint, fit within GS memory, and avoid the entire
 112-page preceding image. Separately attest the exact 56-page backing
 of the active preceding half. Texture visibility includes the ordered
@@ -176,9 +178,11 @@ pixel in the final preceding image. Neither packet covers other HUD
 conventions or filtering modes.
 
 On refusal the packet is unchanged: skip the blend. The caller must
-own and order full DC setup, the packet and complete restoration, keep
-their storage and resource rights through completion, and account for
-any issued work. If work or restoration becomes uncertain, hold at the
+own and order full setup, the packet and complete restoration, including
+texture state; HUD-only restoration does not cover the blend. Retain
+the source through the last queued read, keep packet storage and target
+rights through completion, and account for any issued work. If work or
+restoration becomes uncertain, hold at the
 caller and never resubmit. The encoder does not enable, submit, allocate,
 flush, restore or certify live GPU work.
 

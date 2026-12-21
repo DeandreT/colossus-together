@@ -46,7 +46,7 @@ typedef struct {
  * Supply both 512x224 CT32 color spans (512 pitch), both distinct masked
  * 512x224 Z32 spans, and separately attest the exact active 56-page half
  * of the preceding image's actual backing. Do not infer that span from the
- * copied image dimensions. context is 1 for GS context 1. Set ready to
+ * copied image dimensions. context is the independently verified GS context (1 or 2). Set ready to
  * 1 only with those bindings and exclusive target ownership through the
  * ordered work and restoration. */
 typedef struct {
@@ -79,5 +79,20 @@ int split_blend_hud_packet_build(const CopiedSplit *, const ViewHistory *, const
                                  const LateHudView *, unsigned previous, const CsReadProof *,
                                  const SplitBlendTargetProof *, const SplitBlendPriorProof *,
                                  SplitBlendHudPacket *out);
+
+/* Opt in to either verified GS context (proof->context is exactly 1 or 2).
+ * All other proof and storage requirements above apply. The original
+ * entry points accept only context 1. The caller independently owns the
+ * real source rights and full blend setup and restoration; the HUD-only
+ * restore does not restore texture or other blend state. */
+int split_blend_packet_build_for_context(const CopiedSplit *, const ViewHistory *,
+                                         const LateHudFrame *, const LateHudView *, unsigned previous, const CsReadProof *,
+                                         const SplitBlendTargetProof *, const SplitBlendPriorProof *,
+                                         SplitBlendPacket *out);
+
+int split_blend_hud_packet_build_for_context(const CopiedSplit *, const ViewHistory *,
+                                             const LateHudFrame *, const LateHudView *, unsigned previous, const CsReadProof *,
+                                             const SplitBlendTargetProof *, const SplitBlendPriorProof *,
+                                             SplitBlendHudPacket *out);
 
 #endif
