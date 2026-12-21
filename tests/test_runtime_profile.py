@@ -1748,3 +1748,208 @@ def test_coop_counts_pressure_and_mode_toggle_for_overlap(
     ):
         assert fragment in str(exc.value)
     assert not destination.parent.exists()
+
+
+def test_coop_disjoint_stock_state_shortcuts_preserve_output(source, tmp_path):
+    main_ini = source / "inis/PCSX2.ini"
+    main_ini.write_text(
+        main_ini.read_text().replace(
+            "[Hotkeys]\n",
+            "[Hotkeys]\nLoadStateFromSlot = Keyboard/F3\nSaveStateToSlot = Keyboard/F1\n",
+        )
+        + "[Pad2]\nType = DualShock2\nCross = Keyboard/J\n"
+    )
+    destination = tmp_path / "private"
+    before = snapshot(source)
+    expected = prepare_profile(source, destination, dry_run=True, **_REVISION)
+    assert (
+        prepare_profile(source, destination, dry_run=True, **_COOP_OPTIONS) == expected
+    )
+    assert not destination.exists()
+    assert prepare_profile(source, destination, **_COOP_OPTIONS) == expected
+    config = load(destination / "PCSX2/inis/PCSX2.ini")
+    assert config["Hotkeys"]["LoadStateFromSlot"] == "Keyboard/F3"
+    assert config["Hotkeys"]["SaveStateToSlot"] == "Keyboard/F1"
+    assert config["Pad2"]["Cross"] == "Keyboard/J"
+    assert snapshot(source) == before
+    assert prepare_profile(source, destination, **_REVISION) == expected
+
+
+@pytest.mark.parametrize(
+    "shortcut",
+    [
+        "LoadStateFromSlot",
+        "LoadBackupStateFromSlot",
+        "SaveStateToSlot",
+        "SaveStateAndSelectNextSlot",
+        "SelectNextSlotAndSaveState",
+        "ResetVM",
+        *(
+            f"{name}{slot}"
+            for name in ("LoadStateFromSlot", "SaveStateToSlot")
+            for slot in range(1, 11)
+        ),
+    ],
+)
+def test_coop_recognizes_registered_shortcuts_and_pad_chord_members(
+    source, tmp_path, shortcut
+):
+    game = source / "gamesettings/SCUS-97472_C19A374E.ini"
+    game.write_text(
+        "[Pad2]\nType = DualShock2\nCross = Keyboard/J\nCross = Keyboard/F3 & Keyboard/F8\n"
+        f"[Hotkeys]\n{shortcut.swapcase()} = Keyboard/F3\n"
+    )
+    destination = tmp_path / "absent" / "private"
+    prepare_profile(source, destination, dry_run=True, **_REVISION)
+    with pytest.raises(ProfileError, match="Co-op shortcut overlap") as error:
+        prepare_profile(source, destination, **_COOP_OPTIONS)
+    assert str(error.value) == (
+        f"Co-op shortcut overlap: Keyboard/F3 is mapped to pad2/cross "
+        f"and Hotkeys/{shortcut} in the selected-game INI"
+    )
+    assert not destination.parent.exists()
+
+
+@pytest.mark.parametrize(
+    (
+        "owns_hotkeys",
+        "main_key",
+        "game_key",
+        "named_keys",
+        "copy_main",
+        "conflict_source",
+    ),
+    [
+        (False, "Keyboard/F3", None, [], True, "main INI"),
+        (False, "Keyboard/J", "Keyboard/F3", [], True, "selected-game INI"),
+        (False, "Keyboard/F3", "", ["Keyboard/F3"], True, None),
+        (False, "Keyboard/J", None, ["Keyboard/F3"], True, None),
+        (False, "Keyboard/F3", None, [], False, None),
+        (True, "Keyboard/F3", "Keyboard/F3", [], True, None),
+        (True, "Keyboard/F3", "Keyboard/F3", [""], True, None),
+        (True, "Keyboard/F3", None, ["Keyboard/Shift & Keyboard/F3"], True, None),
+        (
+            True,
+            "Keyboard/J",
+            "Keyboard/J",
+            ["Keyboard/Shift & Keyboard/F3", "Keyboard/F3"],
+            True,
+            "named input profile",
+        ),
+    ],
+)
+def test_coop_state_shortcuts_follow_the_effective_hotkey_map(
+    source,
+    tmp_path,
+    owns_hotkeys,
+    main_key,
+    game_key,
+    named_keys,
+    copy_main,
+    conflict_source,
+):
+    main_ini = source / "inis/PCSX2.ini"
+    main_ini.write_text(
+        main_ini.read_text().replace(
+            "[Hotkeys]\n", f"[Hotkeys]\nLoadStateFromSlot = {main_key}\n"
+        )
+    )
+    game = source / "gamesettings/SCUS-97472_C19A374E.ini"
+    game.write_text(
+        "[EmuCore]\nInputProfileName = SyntheticName\n[Pad]\nUseProfileHotkeyBindings = true\n"
+        + (
+            f"[Hotkeys]\nLoadStateFromSlot = {game_key}\n"
+            if game_key is not None
+            else ""
+        )
+    )
+    named = source / "inputprofiles/SyntheticName.ini"
+    named.parent.mkdir()
+    named.write_text(
+        f"[Pad]\nUseProfileHotkeyBindings = {'true' if owns_hotkeys else 'false'}\n"
+        "[Pad1]\nCross = Keyboard/K\n[Pad2]\nType = DualShock2\nCross = Keyboard/F3\n"
+        "[Hotkeys]\n" + "".join(f"LoadStateFromSlot = {key}\n" for key in named_keys)
+    )
+    before = snapshot(source)
+    destination = tmp_path / "absent" / "private"
+    default = prepare_profile(
+        source, destination, dry_run=True, copy_source_settings=copy_main, **_REVISION
+    )
+    if conflict_source is None:
+        assert (
+            prepare_profile(
+                source,
+                destination,
+                dry_run=True,
+                copy_source_settings=copy_main,
+                **_COOP_OPTIONS,
+            )
+            == default
+        )
+    else:
+        with pytest.raises(ProfileError, match="Co-op shortcut overlap") as error:
+            prepare_profile(
+                source, destination, copy_source_settings=copy_main, **_COOP_OPTIONS
+            )
+        assert str(error.value) == (
+            f"Co-op shortcut overlap: Keyboard/F3 is mapped to pad2/cross "
+            f"and Hotkeys/LoadStateFromSlot in the {conflict_source}"
+        )
+    assert snapshot(source) == before
+    assert not destination.parent.exists()
+
+
+@pytest.mark.parametrize(
+    ("shortcut_input", "sdl", "conflict"),
+    [
+        ("SDL-000/-LeftX", "true", True),
+        ("SDL-00/+LeftX", "true", False),
+        ("SDL-000/-LeftX", "false", False),
+    ],
+)
+def test_coop_state_shortcuts_compare_only_enabled_normalized_sdl_inputs(
+    source, tmp_path, shortcut_input, sdl, conflict
+):
+    main_ini = source / "inis/PCSX2.ini"
+    main_ini.write_text(
+        main_ini.read_text()
+        .replace("[Hotkeys]\n", f"[Hotkeys]\nResetVM = {shortcut_input}\n")
+        .replace("Cross = Keyboard/K\n", "Cross = Keyboard/K\nLLeft = SDL-0/-LeftX\n")
+        + f"[InputSources]\nSDL = {sdl}\n"
+        "[Pad2]\nType = DualShock2\nCross = Keyboard/J\n"
+    )
+    destination = tmp_path / "absent" / "private"
+    if conflict:
+        with pytest.raises(ProfileError, match="Co-op shortcut overlap") as error:
+            prepare_profile(source, destination, **_COOP_OPTIONS)
+        assert str(error.value) == (
+            "Co-op shortcut overlap: SDL-0/-LeftX is mapped to pad1/lleft "
+            "and Hotkeys/ResetVM in the main INI"
+        )
+    else:
+        assert prepare_profile(source, destination, dry_run=True, **_COOP_OPTIONS) == (
+            prepare_profile(source, destination, dry_run=True, **_REVISION)
+        )
+    assert not destination.parent.exists()
+
+
+def test_coop_keeps_save_chords_and_ignores_unlisted_or_unsupported_shortcuts(
+    source, tmp_path
+):
+    main_ini = source / "inis/PCSX2.ini"
+    main_ini.write_text(
+        main_ini.read_text().replace(
+            "[Hotkeys]\n",
+            "[Hotkeys]\nSaveStateToSlot = Keyboard/Shift & Keyboard/F1\n"
+            "LoadState = Keyboard/F1\nReset = Keyboard/F1\nNextSaveStateSlot = Keyboard/F1\n"
+            "LoadStateFromSlot0 = Keyboard/F1\nSaveStateToSlot11 = Keyboard/F1\n"
+            "LoadStateFromSlot = Keyboard/f1\nResetVM = SDL-0/A\n",
+        )
+        + "[Pad2]\nType = DualShock2\nCross = Keyboard/F1\nSquare = SDL-0/FaceSouth\n"
+    )
+    destination = tmp_path / "private"
+    expected = prepare_profile(source, destination, dry_run=True, **_REVISION)
+    assert prepare_profile(source, destination, **_COOP_OPTIONS) == expected
+    config = load(destination / "PCSX2/inis/PCSX2.ini")
+    assert config["Hotkeys"]["SaveStateToSlot"] == "Keyboard/Shift & Keyboard/F1"
+    assert config["Pad2"]["Cross"] == "Keyboard/F1"

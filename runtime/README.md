@@ -166,6 +166,12 @@ deadzone or inversion settings are inconclusive. A pass means disjoint
 supported configured inputs, not connected hardware, independent devices, or
 a playable layout. The check does not change the generated files or manifest.
 
+The opt-in check also rejects a pad input shared with an effective standalone
+save-state, load-state (including backup and fixed slots), or VM reset
+shortcut. It compares supported input spellings only and reports the
+registered shortcut name and its effective source. Multikey hotkey chords,
+other shortcuts, and unsupported hotkey spellings are outside this check.
+
 For hardware-rendering tests without taking over the desktop, use an explicitly
 headless compositor and its own Xwayland display. An Xvfb display alone may not
 provide a Vulkan presentation queue, and software-rendered OpenGL results are

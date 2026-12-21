@@ -143,6 +143,19 @@ _COOP_SDL = re.compile(
 )
 _COOP_ZERO = r"0(?:\.0+)?"
 _COOP_ONE = r"1(?:\.0+)?"
+# PCSX2 v2.8.2 Hotkeys.cpp: save/load operations and VM reset only.
+_COOP_STATE_SHORTCUTS = (
+    "LoadStateFromSlot",
+    "LoadBackupStateFromSlot",
+    "SaveStateToSlot",
+    "SaveStateAndSelectNextSlot",
+    "SelectNextSlotAndSaveState",
+    "ResetVM",
+) + tuple(
+    f"{action}{slot}"
+    for action in ("LoadStateFromSlot", "SaveStateToSlot")
+    for slot in range(1, 11)
+)
 _PAUSE_KEY = "Keyboard/Pause"
 _TOGGLE_PAUSE = ("hotkeys", "togglepause")
 _ACCOUNT_INI = "secrets.ini"
@@ -471,7 +484,7 @@ def _coop_sdl_enabled(layers):
     return enabled
 
 
-def _coop_input_key(part, location):
+def _coop_input_key(part):
     if _COOP_KEYBOARD.fullmatch(part):
         return part
     if match := _COOP_SDL.fullmatch(part):
@@ -480,12 +493,29 @@ def _coop_input_key(part, location):
         # PCSX2 stores the parsed SDL source index in eight bits.
         if len(index) <= 3 and int(index) <= 255:
             return f"SDL-{index}/{control}"
-    raise ProfileError(
-        f"Co-op bindings inconclusive: unsupported input {part!r} at {location}"
-    )
+    return None
 
 
-def _check_coop_bindings(controls, layers):
+def _check_coop_shortcuts(inputs, hotkey_layers):
+    for shortcut in _COOP_STATE_SHORTCUTS:
+        setting = ("hotkeys", shortcut.lower())
+        for source, entries in hotkey_layers:
+            values = entries.get(setting)
+            if not values:
+                continue
+            for value in values:
+                # Only a supported standalone input matches here. Unlike pad
+                # handlers, a hotkey chord does not fire on a member alone.
+                key = _coop_input_key(value)
+                if location := inputs.get(key):
+                    raise ProfileError(
+                        f"Co-op shortcut overlap: {key} is mapped to {location} "
+                        f"and Hotkeys/{shortcut} in the {source}"
+                    )
+            break  # An explicit blank also shadows the lower hotkey layer.
+
+
+def _check_coop_bindings(controls, layers, *, hotkey_layers):
     """Check configured direct input identities on the two emulated main slots."""
     pads = {}
     pads_with_actions = set()
@@ -539,7 +569,14 @@ def _check_coop_bindings(controls, layers):
                     if not sdl_enabled:
                         # An unavailable source prevents the whole chord from registering.
                         continue
-                keys = [_coop_input_key(part, location) for part in parts]
+                keys = []
+                for part in parts:
+                    key = _coop_input_key(part)
+                    if key is None:
+                        raise ProfileError(
+                            f"Co-op bindings inconclusive: unsupported input {part!r} at {location}"
+                        )
+                    keys.append(key)
                 event_keys = {key.replace("/+", "/").replace("/-", "/") for key in keys}
                 if len(event_keys) != len(keys):
                     raise ProfileError(
@@ -563,6 +600,7 @@ def _check_coop_bindings(controls, layers):
             raise ProfileError(
                 f"Co-op bindings require a supported direct input on {section}"
             )
+    _check_coop_shortcuts(pads["pad1"] | pads["pad2"], hotkey_layers)
 
 
 def _add_pause_alternative(data):
@@ -889,7 +927,11 @@ def prepare_profile(
             pad_layers=(base_entries,),
         )
         if check_coop_bindings:
-            _check_coop_bindings(base_entries, (base_entries,))
+            _check_coop_bindings(
+                base_entries,
+                (base_entries,),
+                hotkey_layers=(("main INI", base_entries),),
+            )
     extend_profiles = set()
     for path, game, alternatives, filename in selected_games:
         # GetStringList takes the first layer with entries, even a single "".
@@ -911,7 +953,12 @@ def prepare_profile(
             pad_layers=pad_layers,
         )
         if check_coop_bindings:
-            _check_coop_bindings(controls, pad_layers)
+            hotkey_layers = (
+                (("named input profile", named),)
+                if use_profile_hotkeys
+                else (("selected-game INI", game_entries), ("main INI", base_entries))
+            )
+            _check_coop_bindings(controls, pad_layers, hotkey_layers=hotkey_layers)
         data = _dump(game, alternatives)
         if add_pause:
             if use_profile_hotkeys:
