@@ -32,6 +32,7 @@ HISTORY_SOURCES = (
     FINISH.with_name("fixed_shot.c"),
     FINISH.with_name("copied_split.c"),
     FINISH.with_name("split_blend_packet.c"),
+    FINISH.with_name("blend_extra_restore.c"),
 )
 
 

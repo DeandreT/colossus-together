@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "split_blend_packet.h"
+#include "blend_extra_restore.h"
+#include <stddef.h>
 
 static uint64_t blend_get_word(const uint8_t *bytes)
 {
@@ -194,6 +196,76 @@ static int blend_test_opt_in(const CopiedSplit *candidate, const ViewHistory *hi
                                                 live, target, prior, &out->clean);
 }
 
+static void blend_test_extra_restore(const uint8_t *packet, unsigned size, unsigned context)
+{
+    const unsigned bank = context - 1;
+    uint64_t live_tex1 = UINT64_MAX, live_ac = UINT64_MAX;
+    for (unsigned i = 16; i < size; i += 16) {
+        const uint64_t address = blend_get_word(packet + i + 8);
+        if (address == 0x14 + bank) live_tex1 = blend_get_word(packet + i);
+        if (address == 0x1a) live_ac = blend_get_word(packet + i);
+    }
+    assert(live_tex1 == 1 && live_ac == 1); /* Blend leaves MTBA=0 and AC=1. */
+
+    const BlendExtraShadow shadow = {
+        .effective_tex0 = (UINT64_C(2) << 51) | (UINT64_C(5) << 26) | UINT64_C(0x10100),
+        .tex1 = 0x200, .clamp = 5, .fba = 1, .pabe = 1, .dthe = 1, .scanmsk = 2,
+        .test = 0x30000, .alpha = 0x44, .colclamp = 1,
+        .effective_prim = context == 1 ? 0x256 : 0x56,
+        .rgbaq = (context == 1 ? UINT64_C(0x3fc00000) : UINT64_C(0x40200000)) << 32 | 0x10203040u,
+        .prmodecont = 0, .context = context,
+    };
+    const uint64_t address[] = {
+        0x06 + bank, 0x14 + bank, 0x08 + bank, 0x4a + bank, 0x49, 0x45, 0x22,
+        0x47 + bank, 0x42 + bank, 0x46, 0x00, 0x01, 0x1a,
+    };
+    const uint64_t data[] = {
+        shadow.effective_tex0, shadow.tex1, shadow.clamp, shadow.fba, shadow.pabe, shadow.dthe,
+        shadow.scanmsk, shadow.test, shadow.alpha, shadow.colclamp, shadow.effective_prim,
+        shadow.rgbaq, shadow.prmodecont,
+    };
+    _Alignas(16) uint8_t output[15 * 16], untouched[sizeof output];
+    memset(untouched, 0xa5, sizeof untouched);
+    memcpy(output, untouched, sizeof output);
+    assert(blend_extra_restore(output + 16, 14, context, &shadow) == 13);
+    check_words(output + 16, address, data, 13);
+    assert(memcmp(output, untouched, 16) == 0);
+    assert(memcmp(output + 14 * 16, untouched + 14 * 16, 16) == 0);
+
+    memcpy(output, untouched, sizeof output);
+    assert(!blend_extra_restore(output, 13, context, NULL));
+    assert(!blend_extra_restore(output, 13, 3 - context, &shadow));
+    assert(!blend_extra_restore(output, 12, context, &shadow));
+    assert(!blend_extra_restore(output + 1, 13, context, &shadow));
+    const uint64_t unsupported_tex0[] = {UINT64_C(0x13) << 20, UINT64_C(1) << 61};
+    for (unsigned i = 0; i < sizeof unsupported_tex0 / sizeof unsupported_tex0[0]; ++i) {
+        BlendExtraShadow bad = shadow;
+        bad.effective_tex0 |= unsupported_tex0[i];
+        assert(!blend_extra_restore(output, 13, context, &bad));
+    }
+    const uint32_t invalid_q[] = {0, 0x80000000u, 0x7f800000u, 0x7fc00000u};
+    for (unsigned i = 0; i < sizeof invalid_q / sizeof invalid_q[0]; ++i) {
+        BlendExtraShadow bad = shadow;
+        bad.rgbaq = (uint64_t)invalid_q[i] << 32 | 0x10203040u;
+        assert(!blend_extra_restore(output, 13, context, &bad));
+    }
+    assert(memcmp(output, untouched, sizeof output) == 0);
+
+    struct BlendRestoreOverlap {
+        _Alignas(16) uint8_t before[16];
+        _Alignas(16) BlendExtraShadow saved;
+        uint8_t after[13 * 16];
+    } overlap;
+    uint8_t original[sizeof overlap];
+    memset(&overlap, 0xa5, sizeof overlap);
+    overlap.saved = shadow;
+    memcpy(original, &overlap, sizeof original);
+    assert(!blend_extra_restore(overlap.before, 13, context, &overlap.saved));
+    assert(!blend_extra_restore((uint8_t *)&overlap + offsetof(struct BlendRestoreOverlap, saved) + 16,
+                                13, context, &overlap.saved));
+    assert(memcmp(&overlap, original, sizeof overlap) == 0);
+}
+
 static void blend_test_contexts(const CopiedSplit *candidate, const ViewHistory *history,
                                const LateHudFrame *frame, const LateHudView *view, unsigned previous,
                                const CsReadProof *live, const SplitBlendTargetProof *good,
@@ -208,6 +280,7 @@ static void blend_test_contexts(const CopiedSplit *candidate, const ViewHistory 
     SplitBlendTargetProof target = *good;
     assert(blend_test_opt_in(candidate, history, frame, view, previous, live, &target, prior, protect_hud, &out));
     assert(memcmp(&out, legacy, size) == 0);
+    blend_test_extra_restore(legacy, size, 1);
 
     target.context = 2;
     blend_prior_refused(candidate, history, frame, view, previous, live, &target, prior, protect_hud);
@@ -225,6 +298,7 @@ static void blend_test_contexts(const CopiedSplit *candidate, const ViewHistory 
         assert(blend_get_word(bytes + offset) == (old_data ^ (primitive ? 0x200u : 0u)));
     }
     assert(banked == (protect_hud ? 19u : 13u) && prim == 1);
+    blend_test_extra_restore(bytes, size, 2);
 
     /* Reject without touching any byte, on the same genuine in-draw path. */
     enum { BAD_CONTEXT, MISSING_RIGHT, STALE_TARGET, WRONG_CONTENTS };

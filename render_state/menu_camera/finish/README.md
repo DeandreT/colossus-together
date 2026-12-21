@@ -186,6 +186,19 @@ restoration becomes uncertain, hold at the
 caller and never resubmit. The encoder does not enable, submit, allocate,
 flush, restore or certify live GPU work.
 
+The optional `blend_extra_restore` encodes only the extra state for a
+positive, verified blend in its actual context. Supply a current effective
+CT32 TEX0 shadow with CLD=0. TEX0 is restored before TEX1 while blend
+MTBA=0 is still in force; effective PRIM is restored under AC=1, with
+the saved drawing-mode control (AC) last. The payload adds no tag or kicks.
+
+One exclusive owner must keep full setup, blend and restoration private
+until complete, at an empty primitive boundary with no intervening writes.
+Restore FRAME, ZBUF, XYOFFSET and SCISSOR separately, and verify source
+retention and visibility through the last read. Start later draws with a
+fresh nonempty tag and fresh position, UV or STQ, and vertex attributes.
+These numerical words do not establish hidden or live graphics state.
+
 ### Optional consecutive-pause pair
 
 Link `fullscreen_pair.c` and `paused_history.c` for the optional paused
