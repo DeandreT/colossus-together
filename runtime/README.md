@@ -201,16 +201,20 @@ deadzone or inversion settings are inconclusive. A pass means disjoint
 supported configured inputs, not connected hardware, independent devices, or
 a playable layout. The check does not change the generated files or manifest.
 
-The opt-in check also rejects a pad input shared with any effective standalone
-save-state, load-state (including backup and fixed slots), VM reset,
-`SwapMemCards`, or `ShutdownVM` request shortcut. For the same shortcuts
-it rejects chords of two to four distinct controls when every member maps
-to a supported input and both pads contribute. This includes keyboard keys,
+The opt-in check also rejects a mapped pad input shared with an effective
+standalone save-state, load-state (including backup and fixed slots), VM reset,
+`SwapMemCards`, or `ShutdownVM` request shortcut. It also checks `TogglePause`,
+`OpenPauseMenu`, `FrameAdvance`, `ToggleFrameLimit`, `ToggleTurbo`, `HoldTurbo`,
+`ToggleSlowMotion`, `IncreaseSpeed`, and `DecreaseSpeed`. It sees only retained
+bindings: a single main `TogglePause` replaced by `Keyboard/Pause` is not
+scanned, and the separate `Keyboard/Pause` reservation still applies.
+For these shortcuts, it also rejects chords of two to four distinct controls
+when every member is mapped and both pads contribute. This includes keyboard keys,
 named SDL buttons, signed SDL stick axes, and positive named SDL triggers.
 Opposite signs of the same SDL device axis cannot complete the chord together.
-When an inactive sign clears an
-ordinary direct action, that zero write does not add a shortcut member. The
-half-modifier `Pressure` check still counts both signs for shortcut conflicts.
+When an inactive sign clears an ordinary direct action, that zero write
+does not add a shortcut member. The half-modifier `Pressure` check still
+counts both signs for shortcut conflicts.
 The diagnostic identifies one mapped pad action per chord input, the
 registered shortcut, and its effective settings layer.
 Partial overlaps, single-pad chords, repeated controls, chords longer than four

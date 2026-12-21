@@ -154,8 +154,8 @@ _COOP_ZERO = r"0(?:\.0+)?"
 _COOP_HALF = r"0\.50*"
 _COOP_ONE = r"1(?:\.0+)?"
 _COOP_MAX_CHORD_KEYS = 4  # PCSX2 v2.8.2 InputManager.cpp
-# PCSX2 v2.8.2 Hotkeys.cpp: save/load, VM reset/shutdown, and card swap.
-_COOP_STATE_SHORTCUTS = (
+# PCSX2 v2.8.2 Hotkeys.cpp: state, VM/card, pause, frame, and speed actions.
+_COOP_SHORTCUTS = (
     "LoadStateFromSlot",
     "LoadBackupStateFromSlot",
     "SaveStateToSlot",
@@ -164,25 +164,25 @@ _COOP_STATE_SHORTCUTS = (
     "ResetVM",
     "SwapMemCards",
     "ShutdownVM",
+    "TogglePause",
+    "OpenPauseMenu",
+    "FrameAdvance",
+    "ToggleFrameLimit",
+    "ToggleTurbo",
+    "HoldTurbo",
+    "ToggleSlowMotion",
+    "IncreaseSpeed",
+    "DecreaseSpeed",
 ) + tuple(
     f"{action}{slot}"
     for action in ("LoadStateFromSlot", "SaveStateToSlot")
     for slot in range(1, 11)
 )
 # PCSX2 v2.8.2 common and GS hotkey tables. Qt has no extra host hotkeys.
-_INLINE_HOTKEYS = frozenset(key.lower() for key in _COOP_STATE_SHORTCUTS) | {
+_INLINE_HOTKEYS = frozenset(key.lower() for key in _COOP_SHORTCUTS) | {
     "togglefullscreen",
-    "openpausemenu",
     "openachievementslist",
     "openleaderboardslist",
-    "togglepause",
-    "frameadvance",
-    "toggleframelimit",
-    "toggleturbo",
-    "holdturbo",
-    "toggleslowmotion",
-    "increasespeed",
-    "decreasespeed",
     "reloadpatches",
     "inputrectogglemode",
     "previoussavestateslot",
@@ -580,7 +580,7 @@ def _coop_opposite_stick_key(key):
 
 def _check_coop_shortcuts(pad1, pad2, hotkey_layers):
     inputs = pad1 | pad2
-    for shortcut in _COOP_STATE_SHORTCUTS:
+    for shortcut in _COOP_SHORTCUTS:
         setting = ("hotkeys", shortcut.lower())
         for source, entries in hotkey_layers:
             values = entries.get(setting)

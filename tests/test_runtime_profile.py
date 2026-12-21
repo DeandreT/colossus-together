@@ -2472,6 +2472,15 @@ def test_coop_disjoint_stock_state_shortcuts_preserve_output(source, tmp_path):
         "ResetVM",
         "SwapMemCards",
         "ShutdownVM",
+        "TogglePause",
+        "OpenPauseMenu",
+        "FrameAdvance",
+        "ToggleFrameLimit",
+        "ToggleTurbo",
+        "HoldTurbo",
+        "ToggleSlowMotion",
+        "IncreaseSpeed",
+        "DecreaseSpeed",
         *(
             f"{name}{slot}"
             for name in ("LoadStateFromSlot", "SaveStateToSlot")
@@ -2496,6 +2505,37 @@ def test_coop_recognizes_registered_shortcuts_and_pad_chord_members(
         f"and Hotkeys/{shortcut} in the selected-game INI"
     )
     assert not destination.parent.exists()
+
+
+@pytest.mark.parametrize("check", [_COOP_OPTIONS, _STICK_OPTIONS])
+@pytest.mark.parametrize(
+    "retained", [False, True], ids=["single-replaced", "list-kept"]
+)
+def test_coop_toggle_pause_checks_only_retained_main_bindings(
+    source, tmp_path, keyboard_sticks, check, retained
+):
+    ini = source / "inis/PCSX2.ini"
+    pause = "TogglePause = Keyboard/A"
+    if retained:
+        pause = "TogglePause = Keyboard/F10\n" + pause
+    ini.write_text(ini.read_text().replace("TogglePause = Keyboard/Space", pause))
+    before = snapshot(source)
+    destination = tmp_path / "absent" / "private"
+    if retained:
+        with pytest.raises(
+            ProfileError,
+            match=r"Keyboard/A is mapped to pad1/lup and Hotkeys/TogglePause in the main INI",
+        ):
+            prepare_profile(source, destination, **check)
+        assert not destination.parent.exists()
+    else:
+        expected = prepare_profile(source, destination, **_REVISION)
+        written = snapshot(destination)
+        assert prepare_profile(source, destination, **check) == expected
+        assert snapshot(destination) == written
+        output = destination / "PCSX2/inis/PCSX2.ini"
+        assert pause_bindings(output.read_bytes()) == ["Keyboard/Pause"]
+    assert snapshot(source) == before
 
 
 @pytest.mark.parametrize("shortcut", ["SwapMemCards", "ShutdownVM"])
@@ -2565,6 +2605,7 @@ def test_coop_effective_memory_card_and_shutdown_shortcuts(
     assert snapshot(source) == before
 
 
+@pytest.mark.parametrize("shortcut", ["LoadStateFromSlot", "OpenPauseMenu"])
 @pytest.mark.parametrize(
     (
         "owns_hotkeys",
@@ -2593,9 +2634,10 @@ def test_coop_effective_memory_card_and_shutdown_shortcuts(
         ),
     ],
 )
-def test_coop_state_shortcuts_follow_the_effective_hotkey_map(
+def test_coop_shortcuts_follow_the_effective_hotkey_map(
     source,
     tmp_path,
+    shortcut,
     owns_hotkeys,
     main_key,
     game_key,
@@ -2606,24 +2648,20 @@ def test_coop_state_shortcuts_follow_the_effective_hotkey_map(
     main_ini = source / "inis/PCSX2.ini"
     main_ini.write_text(
         main_ini.read_text().replace(
-            "[Hotkeys]\n", f"[Hotkeys]\nLoadStateFromSlot = {main_key}\n"
+            "[Hotkeys]\n", f"[Hotkeys]\n{shortcut} = {main_key}\n"
         )
     )
     game = source / "gamesettings/SCUS-97472_C19A374E.ini"
     game.write_text(
         "[EmuCore]\nInputProfileName = SyntheticName\n[Pad]\nUseProfileHotkeyBindings = true\n"
-        + (
-            f"[Hotkeys]\nLoadStateFromSlot = {game_key}\n"
-            if game_key is not None
-            else ""
-        )
+        + (f"[Hotkeys]\n{shortcut} = {game_key}\n" if game_key is not None else "")
     )
     named = source / "inputprofiles/SyntheticName.ini"
     named.parent.mkdir()
     named.write_text(
         f"[Pad]\nUseProfileHotkeyBindings = {'true' if owns_hotkeys else 'false'}\n"
         "[Pad1]\nCross = Keyboard/K\n[Pad2]\nType = DualShock2\nCross = Keyboard/F3\n"
-        "[Hotkeys]\n" + "".join(f"LoadStateFromSlot = {key}\n" for key in named_keys)
+        "[Hotkeys]\n" + "".join(f"{shortcut} = {key}\n" for key in named_keys)
     )
     before = snapshot(source)
     destination = tmp_path / "absent" / "private"
@@ -2648,7 +2686,7 @@ def test_coop_state_shortcuts_follow_the_effective_hotkey_map(
             )
         assert str(error.value) == (
             f"Co-op shortcut overlap: Keyboard/F3 is mapped to pad2/cross "
-            f"and Hotkeys/LoadStateFromSlot in the {conflict_source}"
+            f"and Hotkeys/{shortcut} in the {conflict_source}"
         )
     assert snapshot(source) == before
     assert not destination.parent.exists()
