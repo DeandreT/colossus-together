@@ -12,6 +12,7 @@ from game.render_packets import split_display_copy
 from local_config import ee_tool
 
 SOURCE = Path(__file__).resolve().parents[1] / "render_state" / "menu_camera"
+STAGED_INTERVALS = SOURCE / "finish" / "staged_intervals.c"
 SPLIT_SETUP = SOURCE / "finish" / "split_setup_packet.c"
 SPLIT_SETUP_TEST = SPLIT_SETUP.with_name("test_split_setup_packet.c")
 SPLIT_BANK = SOURCE / "finish" / "menu_split_bank.c"
@@ -63,12 +64,12 @@ def run_menu_camera_host(tmp_path, sanitize, sources):
     ):
         flags += ["-fPIE", "-pie"]
 
-    finish_geometry = (SHADOW_GEOMETRY,) if FINISH_TEST in sources else ()
+    finish_helpers = (SHADOW_GEOMETRY, STAGED_INTERVALS) if FINISH_TEST in sources else ()
     executable = tmp_path / "test-menu-camera"
     linked_sources = (*sources, *BANK_SOURCES) if FINISH_TEST in sources else sources
     subprocess.run(
         [compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", *flags,
-         *INCLUDES, *map(str, (*linked_sources, *finish_geometry)), "-o", str(executable)],
+         *INCLUDES, *map(str, (*linked_sources, *finish_helpers)), "-o", str(executable)],
         check=True,
     )
     result = subprocess.run([str(executable)], check=False, env=env)
@@ -164,6 +165,8 @@ def test_menu_camera_freestanding_ee(tmp_path):
         objects.append(compile_ee_object(compiler, source, tmp_path))
 
     objects.insert(2, compile_ee_object(compiler, SPLIT_SETUP, tmp_path))
+    recorder = compile_ee_object(compiler, STAGED_INTERVALS, tmp_path)
+    objects.insert(3, recorder)
     bank_objects = {source: compile_ee_object(compiler, source, tmp_path) for source in BANK_SOURCES}
     combined = tmp_path / "menu_camera_finish.o"
     linker = subprocess.check_output([compiler, "-print-prog-name=ld"], text=True).strip()
@@ -172,6 +175,7 @@ def test_menu_camera_freestanding_ee(tmp_path):
         check=True,
     )
     nm = subprocess.check_output([compiler, "-print-prog-name=nm"], text=True).strip()
+    assert not subprocess.check_output([nm, "-u", recorder], text=True).strip()
     bank_imports = subprocess.check_output([nm, "-u", bank_objects[SPLIT_BANK]], text=True)
     assert sorted(line.split()[-1] for line in bank_imports.splitlines()) == [
         "rb_begin_frame", "rb_capture_p1", "rb_end_frame", "rb_restore_base", "rb_restore_p1",

@@ -113,6 +113,23 @@ missing, abandon the pass before staging. Keep the independent LATE
 packet/context check before the one outer finish. A later fullscreen
 scene still needs its own decision and fresh bank confirmations.
 
+### Optional staged intervals
+
+Keep an `MstRecord` in stable, separate caller storage for each attempt.
+If an initial `NOT_READY` legally retries the same pass, start a fresh
+record. Bracket only real scheduler calls with their original results
+and bracket real view, drain and copy work. Use the actual expected copy
+route and the issued prior frame and submission IDs. Leave the original
+callbacks, slot decisions and sole submission unchanged.
+
+Supply a renderer-independent, read-only, nonyielding monotonic `uint64_t`
+clock with one timebase across the attempt. Missing or malformed marks or
+an absent, failed or regressing clock suppress totals. Gaps include caller
+work such as UI, waits and refused calls. Nested view work (including HUD),
+drains and prior copy count only inside their containing call. These
+intervals measure elapsed time, not CPU busy time, game behavior or GPU
+timing.
+
 ## Optional shared render-state bank
 
 If independent UI can observe banked values, complete

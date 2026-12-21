@@ -1217,6 +1217,8 @@ static void oracle_cases(void)
 
 #include "test_scheduler_slots.inc"
 
+#include "test_staged_intervals.inc"
+
 int main(int argc, char **argv)
 {
     assert(argc == 1 || (argc == 2 && strcmp(argv[1], "--oracle") == 0));
@@ -1245,6 +1247,7 @@ int main(int argc, char **argv)
         pending_copy_read_failures();
         empty_copy_read_failures();
         later_unavailable_reads();
+        mst_test_cases();
         ordinary();
         restoration();
         missing_bank_proof_after_restore();
@@ -1270,6 +1273,7 @@ int main(int argc, char **argv)
     (void)pending_copy_read_failures;
     (void)empty_copy_read_failures;
     (void)later_unavailable_reads;
+    (void)mst_test_cases;
     (void)ordinary;
     (void)restoration;
     (void)missing_bank_proof_after_restore;
