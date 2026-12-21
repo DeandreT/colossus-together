@@ -1232,6 +1232,7 @@ static void checked_history_cases(void);
 #include "test_hud_accuracy.inc"
 #include "test_split_color.inc"
 #include "test_split_depth.inc"
+#include "test_display_reuse.inc"
 
 int main(int argc, char **argv)
 {
@@ -1273,6 +1274,7 @@ int main(int argc, char **argv)
         hud_accuracy_cases();
         split_color_cases();
         split_depth_cases();
+        display_reuse_cases();
         ordinary();
         restoration();
         missing_bank_proof_after_restore();
@@ -1311,6 +1313,7 @@ int main(int argc, char **argv)
     (void)hud_accuracy_cases;
     (void)split_color_cases;
     (void)split_depth_cases;
+    (void)display_reuse_cases;
     (void)ordinary;
     (void)restoration;
     (void)missing_bank_proof_after_restore;
