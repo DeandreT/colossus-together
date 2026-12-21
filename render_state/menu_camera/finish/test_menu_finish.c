@@ -1213,6 +1213,8 @@ static void oracle_cases(void)
     assert(fields == EOF && feof(stdin));
 }
 
+#include "test_scheduler_slots.inc"
+
 int main(int argc, char **argv)
 {
     assert(argc == 1 || (argc == 2 && strcmp(argv[1], "--oracle") == 0));
@@ -1236,6 +1238,7 @@ int main(int argc, char **argv)
     if (argc == 2) {
         oracle_cases();
     } else {
+        scheduler_slots_cases();
         pending_copy_read_retry();
         pending_copy_read_failures();
         empty_copy_read_failures();
@@ -1258,6 +1261,7 @@ int main(int argc, char **argv)
     return 0;
 #else
     /* Keep the test translation unit buildable when there is no low mapping. */
+    (void)scheduler_slots_cases;
     (void)pending_copy_read_retry;
     (void)pending_copy_read_failures;
     (void)empty_copy_read_failures;

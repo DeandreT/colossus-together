@@ -87,7 +87,8 @@ typedef enum {
     MENU_FINISH_BUILD_FAILED,
     MENU_FINISH_COPY_FAILED,
     MENU_FINISH_SUBMIT_FAILED,
-    MENU_FINISH_NOT_READY
+    MENU_FINISH_NOT_READY,
+    MENU_FINISH_MORE /* Staged API only: the pass remains reserved. */
 } MenuFinishStatus;
 
 /* One ordinary scheduler pass. fade_skipped is affirmative evidence that the
@@ -119,5 +120,43 @@ MenuFinishStatus menu_finish_frame_early_copy(MenuFinishState *, uint64_t frame_
                                              uint32_t camera, uint32_t fade_skipped,
                                              const MenuFinishCallbacks *,
                                              const MenuEarlyCopy *early);
+
+typedef enum { MENU_SLOT_LATE, MENU_SLOT_COPY, MENU_SLOT_SUBMIT } MenuFinishSlot;
+
+/* Return 1 only with fresh authority over the exact pass's live packet
+ * set, context and render ownership for this slot. For LATE this includes
+ * ownership after independent UI. Keep these facts stable through the call.
+ * Read-only, non-yielding, no reentry. Copy still needs its own proof. */
+typedef int (*MenuSlotOwner)(void *, const LateHudFrame *, MchBuildMode, MenuFinishSlot);
+
+/* Zero initially. One serialized owner; do not copy or modify a live
+ * continuation or independently drive its decision or handoff. Keep the
+ * callback table and referenced objects alive through completion or
+ * abandonment. early is consumed inside begin and is not retained. */
+typedef struct {
+    MenuFinishState *state;
+    const MenuFinishCallbacks *calls;
+    MenuSlotOwner owns;
+    LateHudFrame frame;
+    MchBuildMode build;
+    uint32_t early;
+} MenuFinishSlots;
+
+/* Start at the scene slot or with affirmative full-fade skip before UI.
+ * MORE allows the caller's separately owned UI; it grants no packet or
+ * optional bank authority. Handle any open bank before UI can touch it.
+ * Initial NOT_READY has exactly the synchronous retry contract. */
+MenuFinishStatus menu_finish_slots_begin(MenuFinishSlots *, MenuFinishState *,
+                                         uint64_t frame_id, uint32_t camera, uint32_t fade_skipped,
+                                         const MenuFinishCallbacks *, const MenuEarlyCopy *early,
+                                         MenuSlotOwner owns);
+/* LATE, COPY, SUBMIT in order. Only SUBMIT can complete with OK. Stale,
+ * duplicate or out-of-order calls are refused without advancing the pass.
+ * Failure of the required continuation holds even a skipped scene, since
+ * intervening UI may have staged work. No later NOT_READY. */
+MenuFinishStatus menu_finish_slots_next(MenuFinishSlots *, uint64_t frame_id, MenuFinishSlot);
+/* Hold an abandoned live pass without issuing any operation or changing
+ * its handoff. Returns 1 for the exact waiting pass, 0 on refusal. */
+int menu_finish_slots_abandon(MenuFinishSlots *, uint64_t frame_id);
 
 #endif

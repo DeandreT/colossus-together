@@ -69,7 +69,36 @@ The synthetic tests link the decision, handoff and late HUD. This caller has
 no runtime wiring and does not establish a native finish, dirty restore,
 graphics completion, or retention guarantee.
 
+## Optional scheduler slots
+
+`menu_finish_slots_begin` admits one pass and runs the scene or records an
+affirmative full-fade skip. Call it even when the scene slot is omitted,
+before independent UI can stage work. `MENU_FINISH_MORE` reserves the pass
+for the caller's UI and then `menu_finish_slots_next` at LATE, COPY and
+SUBMIT, in that order. Only SUBMIT returns `MENU_FINISH_OK`. It samples the
+final binding, reserves, dispatches and acknowledges within that slot.
+The synchronous entries still run the same operations without these returns.
+
+Carry one serialized continuation and stable callbacks through the pass.
+UI is independently owned. Before each continuation the caller's `owns`
+callback must attest the exact live packet set and context for the saved
+frame and build; frame/identity/publication equality alone is insufficient.
+The early route still copies before the scene and requires scheduler-owned
+suppression of the later copy. An acknowledged copy stays acknowledged on
+failure; an uncertain copy remains unresolved. Initial `NOT_READY` is the
+only deferral. Failure of a required continuation holds the pass, including
+a skipped scene that may have accrued UI packets. Abandon a missed slot
+explicitly; without completion or abandonment the caller stays reserved.
+Stale, duplicate and out-of-order calls cannot issue work or advance it.
+
 ## Optional shared render-state bank
+
+If independent UI can observe banked values, complete
+`menu_split_bank_before_late` after the successful staged split scene and
+before UI, rather than from `late_packets`. Both views have finished and
+closed. Verify current ownership, exclusion and the bank fences first.
+On failure abandon the pass; do not run UI on those values or retry the
+bank. After success do not run the bank helper again at late.
 
 An authored split caller can link `menu_split_bank.c` and `bank.c` and use
 the two helpers in its own adapters. Keep the existing callback context;
@@ -85,13 +114,13 @@ if (menu_split_bank_before_late(bank, build) != RB_OK) return 0;
 return original_late(user, frame, build);
 ```
 
-Use both adapters for the same serialized finish pass and the same bank.
+Use both helpers for the same serialized finish pass and the same bank.
 Before opting in, require an actual successful `rb_init` result; an alias
 refusal can leave the object untouched. The bank must be idle and fault-free
 at the first draw. Capture the base after once-only global maintenance and
 before either view mutates it. The view-1 adapter runs only after the first
 view's finish, HUD binding, drain and current checks. It saves P1 and restores
-the base. The split late adapter restores P1 and ends the bank before any
+the base. The before-late helper restores P1 and ends the bank before any
 original late packets. Fullscreen and fade skip perform no bank operations.
 
 Supply a complete, immutable range plan for the owned values in question and
@@ -137,9 +166,10 @@ fullscreen or fade-only route), its lease, and the exact verified destination.
 When using a split copy plan, the frozen destination must be that binding;
 the callback cannot substitute a different destination or copy route.
 An accepted copy is acknowledged before any current-frame build. Fresh
-frame/identity/publication comparisons bracket the copy. The current
-identity must be at least the latest scene identity and, before an early
-copy, at least the pending submission's identity (including fade-only).
+frame/identity/publication comparisons bracket the copy. Admission for
+either route rejects identities older than the pending submission
+(including fade-only). Early copy also requires at least the latest scene
+identity before issuing anything.
 Current-frame prepare, dirty restore, per-view finishes and drains, late
 finish and submission retain their order. The early entry never calls the
 ordinary copy callbacks. The scheduler must suppress the duplicate outside
