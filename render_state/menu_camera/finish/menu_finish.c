@@ -1,0 +1,188 @@
+#include "menu_finish.h"
+
+enum { PASS_IDLE, PASS_ACTIVE, PASS_WORK_STARTED, PASS_HELD };
+
+typedef struct {
+    MenuFinishState *state;
+    const McdCallbacks *callbacks;
+} PrepareCall;
+
+static int read_evidence(void *user, uint32_t camera, McdEvidence *out)
+{
+    const PrepareCall *prepare = user;
+    return prepare->callbacks->read_evidence(prepare->callbacks->user, camera, out);
+}
+
+static int prepare_drain(void *user)
+{
+    const PrepareCall *prepare = user;
+    if (!prepare->callbacks->drain) return -1;
+    prepare->state->busy = PASS_WORK_STARTED;
+    return prepare->callbacks->drain(prepare->callbacks->user);
+}
+
+static int prepare_restore(void *user, uint32_t completed)
+{
+    const PrepareCall *prepare = user;
+    /* mcd_prepare_render reaches restore only after the tracked drain. */
+    if (!prepare->callbacks->restore_fullscreen) return -1;
+    return prepare->callbacks->restore_fullscreen(prepare->callbacks->user, completed);
+}
+
+static int still_current(const MenuFinishCallbacks *calls, const LateHudFrame *frame)
+{
+    LateHudFrame now = {0};
+    return calls->current(calls->user, &now) == 1 &&
+           now.frame_id == frame->frame_id &&
+           now.identity_gen == frame->identity_gen &&
+           now.lifecycle_published == frame->lifecycle_published;
+}
+
+static int split_views(MenuFinishState *state, const MenuFinishCallbacks *calls,
+                       const LateHudFrame *frame)
+{
+    state->busy = PASS_WORK_STARTED;
+    uint32_t index;
+    for (index = 0; index < 2u; ++index) {
+        LateHudView view = {0};
+        if (calls->draw_view(calls->user, frame, index, &view) != 1 ||
+            view.frame_id != frame->frame_id || view.identity_gen != frame->identity_gen ||
+            view.view != index || view.finish_window_open != 0u ||
+            !still_current(calls, frame) ||
+            calls->finish_view(calls->user, &view) != 1 || !still_current(calls, frame)) {
+            return 0;
+        }
+        view.finish_window_open = 1u;
+        late_hud_draw(&state->hud, &state->decision, frame, &view, calls->hud);
+        const int hud_bound = state->hud.attempted_frame == frame->frame_id &&
+                              (state->hud.attempted_views & (1u << index)) != 0u;
+        /* Close a confirmed finish even after a HUD veto, but let drain_view
+         * independently verify ownership before touching the active view. */
+        if (!still_current(calls, frame) || calls->drain_view(calls->user, &view) != 1 ||
+            !still_current(calls, frame) || !hud_bound) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static MchBuildMode build_frame(MenuFinishState *state, const MenuFinishCallbacks *calls,
+                               const LateHudFrame *frame, uint32_t camera, uint32_t fade_skipped)
+{
+    McdState *decision = &state->decision;
+    McdRenderAction action;
+
+    if (fade_skipped) {
+        return mcd_note_render_skipped(decision, frame->frame_id) == MCD_OK
+                   ? MCH_BUILD_SKIPPED : MCH_BUILD_UNKNOWN;
+    }
+
+    PrepareCall context = {state, &calls->decision};
+    const McdCallbacks prepare = {&context, calls->decision.read_evidence ? read_evidence : NULL,
+                                  prepare_drain, prepare_restore};
+    if (mcd_prepare_render(decision, frame->frame_id, camera, &prepare) != MCD_OK ||
+        !still_current(calls, frame) ||
+        mcd_consume_render(decision, frame->frame_id, camera, frame->lifecycle_published,
+                           frame->identity_gen, &action) != MCD_OK) {
+        return MCH_BUILD_UNKNOWN;
+    }
+
+    if (action == MCD_RENDER_SPLIT) {
+        if (!calls->draw_view || !calls->finish_view || !calls->drain_view ||
+            !calls->hud || !split_views(state, calls, frame)) return MCH_BUILD_UNKNOWN;
+    } else {
+        if (action != MCD_RENDER_FULLSCREEN_ORIGINAL || !calls->draw_fullscreen)
+            return MCH_BUILD_UNKNOWN;
+        state->busy = PASS_WORK_STARTED;
+        if (calls->draw_fullscreen(calls->user, frame) != 1) return MCH_BUILD_UNKNOWN;
+    }
+
+    if (!still_current(calls, frame) ||
+        mcd_finish_render(decision, frame->frame_id, frame->identity_gen, 1) != MCD_OK) {
+        return MCH_BUILD_UNKNOWN;
+    }
+    return action == MCD_RENDER_SPLIT ? MCH_BUILD_SPLIT : MCH_BUILD_FULLSCREEN;
+}
+
+static int finish_late(MenuFinishState *state, const MenuFinishCallbacks *calls,
+                       const LateHudFrame *frame, MchBuildMode build)
+{
+    if (build != MCH_BUILD_SPLIT && !calls->finish_outer) return 0;
+    /* Even a fade-only pass may have staged packets by the late slot. */
+    state->busy = PASS_WORK_STARTED;
+    if (calls->late_packets(calls->user, frame, build) != 1 || !still_current(calls, frame))
+        return 0;
+    return build == MCH_BUILD_SPLIT ||
+           (calls->finish_outer(calls->user, frame, build) == 1 && still_current(calls, frame));
+}
+
+static int copy_previous(MchState *handoff, const MenuFinishCallbacks *calls, uint64_t frame_id)
+{
+    MchCopyProof proof = {0};
+    MchSubmission previous;
+    if (handoff->phase == MCH_EMPTY) return 1;
+    if (!calls->copy_proof || !calls->copy ||
+        calls->copy_proof(calls->user, frame_id, &proof) != 1 ||
+        mch_begin_copy(handoff, &proof, &previous) != MCH_OK) return 0;
+    const uint32_t complete = calls->copy(calls->user, &previous, &proof.retained);
+    return mch_ack_copy(handoff, frame_id, &proof.retained, complete) == MCH_OK;
+}
+
+static MenuFinishStatus run_frame(MenuFinishState *state, const MenuFinishCallbacks *calls,
+                                  uint64_t frame_id, uint32_t camera, uint32_t fade_skipped)
+{
+    LateHudFrame frame = {0};
+    MchSubmission candidate = {0}, actual = {0};
+    if (calls->current(calls->user, &frame) != 1 || frame.frame_id != frame_id ||
+        frame.identity_gen == 0u || frame.lifecycle_published > 1u) {
+        return MENU_FINISH_BUILD_FAILED;
+    }
+
+    const MchBuildMode build = build_frame(state, calls, &frame, camera, fade_skipped);
+    if (build == MCH_BUILD_UNKNOWN ||
+        mch_build_mode(&state->decision, frame_id, frame.lifecycle_published,
+                        frame.identity_gen) != build ||
+        !finish_late(state, calls, &frame, build)) {
+        if (state->decision.phase != MCD_PHASE_FAILED)
+            mcd_invalidate_frame(&state->decision, frame_id, MCD_REASON_REJECTED);
+        return MENU_FINISH_BUILD_FAILED;
+    }
+
+    if (!copy_previous(&state->handoff, calls, frame_id)) return MENU_FINISH_COPY_FAILED;
+    if (!still_current(calls, &frame) ||
+        calls->submission(calls->user, &frame, build, &candidate) != 1 ||
+        candidate.identity_gen != frame.identity_gen || !still_current(calls, &frame) ||
+        mch_reserve_submission(&state->handoff, &state->decision, frame.lifecycle_published,
+                               &candidate) != MCH_OK) {
+        return MENU_FINISH_SUBMIT_FAILED;
+    }
+
+    const MchSubmitResult result = calls->submit(calls->user, &candidate, &actual);
+    if (mch_ack_submission(&state->handoff, &actual, result) != MCH_OK ||
+        result != MCH_SUBMITTED) return MENU_FINISH_SUBMIT_FAILED;
+    return MENU_FINISH_OK;
+}
+
+MenuFinishStatus menu_finish_frame(MenuFinishState *state, uint64_t frame_id,
+                                   uint32_t camera, uint32_t fade_skipped,
+                                   const MenuFinishCallbacks *calls)
+{
+    if (!state || !calls || !calls->current || !calls->late_packets ||
+        !calls->submission || !calls->submit || !state->decision.initialized ||
+        state->busy || !frame_id || frame_id == UINT64_MAX || fade_skipped > 1u ||
+        (!fade_skipped && !camera) ||
+        (state->decision.frame_id && frame_id != state->decision.frame_id + 1u) ||
+        (state->handoff.phase != MCH_EMPTY &&
+         (state->handoff.phase != MCH_PENDING_COPY ||
+          frame_id != state->handoff.record.frame_id + 1u))) {
+        return MENU_FINISH_REFUSED;
+    }
+
+    state->busy = PASS_ACTIVE;
+    MenuFinishStatus status = MENU_FINISH_REFUSED;
+    if (mcd_begin_frame(&state->decision, frame_id) == MCD_OK)
+        status = run_frame(state, calls, frame_id, camera, fade_skipped);
+    state->busy = status != MENU_FINISH_OK && state->busy == PASS_WORK_STARTED
+                      ? PASS_HELD : PASS_IDLE;
+    return status;
+}

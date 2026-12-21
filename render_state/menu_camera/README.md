@@ -33,4 +33,5 @@ and again after restoring. The component has no runtime wiring.
   establish that, and this API grants no permission to copy. The
   [submitted-frame handoff](handoff/README.md) and
   [late per-view health and grip draw](late_hud/README.md) are separate
-  components.
+  components. The [ordinary finish caller](finish/README.md) sequences them
+  after early selection work without changing selection cadence.
