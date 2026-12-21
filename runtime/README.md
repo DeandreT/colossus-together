@@ -195,6 +195,18 @@ Partial overlaps, single-pad chords, repeated controls, chords longer than four
 inputs, other shortcuts, and unsupported spellings are outside this additional
 check. The existing INI syntax is unchanged.
 
+Use `--check-coop-sticks` (Python: `check_coop_sticks=True`) to also require all
+eight left- and right-stick directions on both pads. It implies
+`--check-coop-bindings` and requires an explicit serial and CRC. Each direction
+needs a supported enabled direct binding. Alternatives and individual
+combination members count. One control cannot drive different stick directions
+on a pad, except that opposite signs of one SDL stick axis may drive opposing
+directions of one logical axis. Across pads, the two signs are always one
+control when either mapping drives a stick direction, including when the other
+mapping is a button. Same-pad non-stick sharing follows the existing policy.
+Partial layouts remain valid under the older check. This checks configuration
+only and leaves the output and manifest unchanged.
+
 For hardware-rendering tests without taking over the desktop, use an explicitly
 headless compositor and its own Xwayland display. An Xvfb display alone may not
 provide a Vulkan presentation queue, and software-rendered OpenGL results are

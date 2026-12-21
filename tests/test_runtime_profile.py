@@ -1856,8 +1856,12 @@ def test_coop_game_blank_shadows_main_binding_and_cli_reports_failure(
     assert not destination.exists()
 
 
+_STICK_OPTIONS = _REVISION | {"check_coop_sticks": True}
+
+
+@pytest.mark.parametrize("check", [_COOP_OPTIONS, _STICK_OPTIONS])
 @pytest.mark.parametrize("named", [False, True])
-def test_coop_accepts_two_standard_sdl_auto_mappings(source, tmp_path, named):
+def test_coop_accepts_two_standard_sdl_auto_mappings(source, tmp_path, named, check):
     def standard_pad(pad, device):
         return (
             f"[Pad{pad}]\nType = DualShock2\n"
@@ -1892,16 +1896,164 @@ def test_coop_accepts_two_standard_sdl_auto_mappings(source, tmp_path, named):
     )
     assert (
         prepare_profile(
-            source, destination, dry_run=True, **copy_options, **_COOP_OPTIONS
+            source, destination, dry_run=True, **copy_options, **check
         )
         == expected
     )
     assert not destination.exists()
     assert (
-        prepare_profile(source, destination, **copy_options, **_COOP_OPTIONS)
+        prepare_profile(source, destination, **copy_options, **check)
         == expected
     )
     assert prepare_profile(source, destination, **copy_options, **_REVISION) == expected
+
+
+@pytest.fixture
+def keyboard_sticks(source):
+    def pad(number, keys):
+        directions = ("LUp", "LDown", "LLeft", "LRight", "RUp", "RDown", "RLeft", "RRight")
+        return f"[Pad{number}]\nType = DualShock2\n" + "".join(
+            f"{direction} = Keyboard/{key}\n" for direction, key in zip(directions, keys)
+        )
+
+    bindings = pad(1, "ABCDEFGH") + pad(2, "IJKLMNOP")
+    ini = source / "inis/PCSX2.ini"
+    ini.write_text(ini.read_text().replace("[Pad1]\nCross = Keyboard/K\n", bindings))
+    return bindings
+
+
+@pytest.mark.parametrize(
+    ("settings", "error"),
+    [
+        ("[Pad1]\nLDown = Keyboard/A\n", r"pad1/lup.*pad1/ldown"),
+        ("[Pad1]\nLUp = SDL-03/-RightX\nLDown = SDL-3/-RightX\n", r"pad1/lup.*pad1/ldown"),
+        ("[Pad1]\nLUp = SDL-03/-RightX\nRUp = SDL-3/+RightX\n", r"pad1/lup.*pad1/rup"),
+        ("[Pad1]\nLUp = SDL-03/-RightX\nLLeft = SDL-3/+RightX\n", r"pad1/lup.*pad1/lleft"),
+        ("[Pad1]\nLUp = SDL-03/-RightX\n[Pad2]\nRDown = SDL-3/+RightX\n", r"pad1/lup.*pad2/rdown"),
+        ("[Pad1]\nLUp = SDL-03/-RightX\n[Pad2]\nCross = SDL-3/+RightX\n", r"pad1/lup.*pad2/cross"),
+        ("[Pad1]\nCross = SDL-03/-RightX\n[Pad2]\nRDown = SDL-3/+RightX\n", r"pad2/rdown.*pad1/cross"),
+        ("[Pad1]\nLRight = Keyboard/D\nLRight = Keyboard/A\n", r"pad1/lup.*pad1/lright"),
+        ("[Pad2]\nRDown =\n", r"supported direct input on pad2/rdown"),
+        ("[Pad2]\nRDownScale = 0\n", r"supported direct input on pad2/rdown"),
+    ],
+)
+def test_coop_sticks_coupling_and_game_overrides(
+    source, tmp_path, keyboard_sticks, settings, error
+):
+    game = source / "gamesettings/SCUS-97472_C19A374E.ini"
+    game.write_text(settings)
+    before = snapshot(source)
+    destination = tmp_path / "absent" / "private"
+    prepare_profile(source, destination, dry_run=True, **_COOP_OPTIONS)
+    with pytest.raises(ProfileError, match=error):
+        prepare_profile(source, destination, **_STICK_OPTIONS)
+    assert not destination.parent.exists()
+    assert snapshot(source) == before
+
+
+def test_coop_sticks_remapped_axis_and_alternatives_preserve_output(
+    source, tmp_path, keyboard_sticks
+):
+    game = source / "gamesettings/SCUS-97472_C19A374E.ini"
+    game.write_text(
+        "[Pad1]\nLUp = SDL-04/+RightX\nLUp = Keyboard/A\nLUp = SDL-4/+RightX\n"
+        "LDown = SDL-4/-RightX\nCross = Keyboard/A\n"
+        "[Pad2]\nCross = SDL-4/+RightY\n"
+    )
+    before = snapshot(source)
+    destination = tmp_path / "private"
+    manifest = prepare_profile(source, destination, dry_run=True, **_REVISION)
+    assert prepare_profile(source, destination, **_STICK_OPTIONS) == manifest
+    written = snapshot(destination)
+    for options in (_REVISION, _COOP_OPTIONS, _STICK_OPTIONS | _COOP_OPTIONS):
+        assert prepare_profile(source, destination, **options) == manifest
+        assert snapshot(destination) == written
+    assert snapshot(source) == before
+    selected = written["PCSX2/gamesettings/SCUS-97472_C19A374E.ini"].decode()
+    assert [line.split("=", 1)[1].strip() for line in selected.splitlines()
+            if line.startswith("LUp ")] == [
+        "SDL-04/+RightX", "Keyboard/A", "SDL-4/+RightX",
+    ]
+
+
+def test_coop_sticks_face_buttons_alone_still_pass_older_check(source, tmp_path):
+    game = source / "gamesettings/SCUS-97472_C19A374E.ini"
+    game.write_text("[Pad2]\nType = DualShock2\nCross = Keyboard/J\n")
+    destination = tmp_path / "absent" / "private"
+    prepare_profile(source, destination, dry_run=True, **_COOP_OPTIONS)
+    with pytest.raises(ProfileError, match="supported direct input on pad1/lup"):
+        prepare_profile(source, destination, **_STICK_OPTIONS)
+    assert not destination.parent.exists()
+
+
+@pytest.mark.parametrize(
+    ("binding", "enabled", "error"),
+    [
+        ("Keyboard/A & Keyboard/V", True, None),
+        ("Keyboard/A & Keyboard/E", True, r"pad1/lup.*pad1/rup"),
+        ("Keyboard/A & SDL-0/FaceSouth", False, r"supported direct input on pad1/lup"),
+        ("", True, r"supported direct input on pad1/lup"),
+    ],
+)
+def test_coop_sticks_named_exclusivity_and_members(
+    source, tmp_path, keyboard_sticks, binding, enabled, error
+):
+    game = source / "gamesettings/SCUS-97472_C19A374E.ini"
+    game.write_text(
+        "[EmuCore]\nInputProfileName = Sticks\n[Pad1]\nLUp =\n"
+        f"[InputSources]\nSDL = {str(enabled).lower()}\n"
+    )
+    profile = source / "inputprofiles/Sticks.ini"
+    profile.parent.mkdir()
+    profile.write_text(keyboard_sticks.replace("LUp = Keyboard/A", f"LUp = {binding}"))
+    destination = tmp_path / "absent" / "private"
+    before = snapshot(source)
+    prepare_profile(source, destination, dry_run=True, **_COOP_OPTIONS)
+    if error:
+        with pytest.raises(ProfileError, match=error):
+            prepare_profile(source, destination, **_STICK_OPTIONS)
+    else:
+        assert prepare_profile(source, destination, dry_run=True, **_STICK_OPTIONS) == (
+            prepare_profile(source, destination, dry_run=True, **_REVISION)
+        )
+    assert not destination.parent.exists()
+    assert snapshot(source) == before
+
+
+def test_coop_sticks_cli_opt_in_and_inherited_checks(
+    source, tmp_path, monkeypatch, capsys, keyboard_sticks
+):
+    destination = tmp_path / "absent" / "private"
+    argv = ["runtime.profile", str(source), str(destination), "--check-coop-sticks"]
+    with pytest.raises(ProfileError, match="check_coop_sticks requires selected_serial and selected_crc"):
+        prepare_profile(source, destination, check_coop_sticks=True, selected_serial="SCUS-97472")
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2
+    assert "check_coop_sticks requires selected_serial and selected_crc" in capsys.readouterr().err
+    argv += ["--selected-serial", "SCUS-97472", "--selected-crc", "C19A374E"]
+    game = source / "gamesettings/SCUS-97472_C19A374E.ini"
+    game.write_text("[Hotkeys]\nResetVM = Keyboard/A\n")
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2
+    assert "shortcut overlap: Keyboard/A is mapped to pad1/lup" in capsys.readouterr().err
+    assert not destination.parent.exists()
+    game.write_text("[Pad1]\nLUp =\n")
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2
+    assert "supported direct input on pad1/lup" in capsys.readouterr().err
+    assert not destination.parent.exists()
+    game.write_text("[Pad1]\nLUp = Keyboard/A\n")
+    expected = prepare_profile(source, destination, dry_run=True, **_REVISION)
+    argv += ["--dry-run"]
+    for flags in ([], ["--check-coop-bindings"]):
+        monkeypatch.setattr(sys, "argv", argv + flags)
+        main()
+        assert json.loads(capsys.readouterr().out) == expected
+    assert not destination.parent.exists()
 
 
 @pytest.mark.parametrize(
