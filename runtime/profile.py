@@ -143,6 +143,7 @@ _COOP_SDL = re.compile(
 )
 _COOP_ZERO = r"0(?:\.0+)?"
 _COOP_ONE = r"1(?:\.0+)?"
+_COOP_MAX_CHORD_KEYS = 4  # PCSX2 v2.8.2 InputManager.cpp
 # PCSX2 v2.8.2 Hotkeys.cpp: save/load operations and VM reset only.
 _COOP_STATE_SHORTCUTS = (
     "LoadStateFromSlot",
@@ -517,22 +518,20 @@ def _check_coop_shortcuts(pad1, pad2, hotkey_layers):
                     )
 
                 parts = value.split("&")
-                if len(parts) != 2:
+                if not 2 <= len(parts) <= _COOP_MAX_CHORD_KEYS:
                     continue
-                first, second = (_coop_input_key(part.strip(" \t")) for part in parts)
+                keys = [_coop_input_key(part.strip(" \t")) for part in parts]
+                if not all(key in inputs for key in keys):
+                    continue
                 # Opposite signs share one physical axis and cannot arm both members.
-                if (
-                    not first
-                    or not second
-                    or _coop_event_key(first) == _coop_event_key(second)
-                ):
+                if len({_coop_event_key(key) for key in keys}) != len(keys):
                     continue
-                if first in pad2:
-                    first, second = second, first
-                if first in pad1 and second in pad2:
+                first = [f"{key} ({pad1[key]})" for key in keys if key in pad1]
+                second = [f"{key} ({pad2[key]})" for key in keys if key in pad2]
+                if first and second:
+                    members = " and ".join(first + second)
                     raise ProfileError(
-                        f"Co-op shortcut chord overlap: {first} ({pad1[first]}) "
-                        f"and {second} ({pad2[second]}) complete "
+                        f"Co-op shortcut chord overlap: {members} complete "
                         f"Hotkeys/{shortcut} in the {source}"
                     )
             break  # An explicit blank also shadows the lower hotkey layer.
@@ -582,7 +581,7 @@ def _check_coop_bindings(controls, layers, *, hotkey_layers):
             _coop_setting((controls,), section, f"{action}deadzone", "0", _COOP_ZERO)
             for value in filter(None, values):
                 parts = [part.strip(" \t") for part in value.split("&")]
-                if len(parts) > 4 or not all(parts):
+                if len(parts) > _COOP_MAX_CHORD_KEYS or not all(parts):
                     raise ProfileError(
                         f"Co-op bindings inconclusive: invalid chord at {location}"
                     )

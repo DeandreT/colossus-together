@@ -168,14 +168,16 @@ a playable layout. The check does not change the generated files or manifest.
 
 The opt-in check also rejects a pad input shared with an effective standalone
 save-state, load-state (including backup and fixed slots), or VM reset
-shortcut. For those same shortcuts it also rejects a chord of exactly two
-supported inputs, one mapped to each pad: keyboard keys, named SDL buttons,
-signed SDL stick axes, or positive named SDL triggers. The inputs must be
-distinct controls; opposite signs of the same SDL device axis cannot complete
-the chord together. This uses the existing INI syntax. The diagnostic identifies
-both pad actions, the registered shortcut, and its effective settings layer.
-Partial overlaps, same-pad pairs, duplicate inputs, longer chords, other
-shortcuts, and unsupported spellings are outside this additional check.
+shortcut. For those same shortcuts it also rejects chords of two to four
+distinct controls when every member maps to a supported input and both pads
+contribute. This includes keyboard keys, named SDL buttons, signed SDL stick
+axes, and positive named SDL triggers. Opposite signs of the same SDL device
+axis cannot complete the chord together. The diagnostic identifies one mapped
+pad action per chord input, the registered shortcut, and its effective settings
+layer.
+Partial overlaps, single-pad chords, repeated controls, chords longer than four
+inputs, other shortcuts, and unsupported spellings are outside this additional
+check. The existing INI syntax is unchanged.
 
 For hardware-rendering tests without taking over the desktop, use an explicitly
 headless compositor and its own Xwayland display. An Xvfb display alone may not

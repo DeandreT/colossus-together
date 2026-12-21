@@ -2063,15 +2063,23 @@ def test_coop_joint_shortcuts_follow_effective_layers(
         ("SaveStateToSlot", "Keyboard/K & Keyboard/U"),
         ("SaveStateToSlot", "Keyboard/K & Keyboard/K"),
         ("SaveStateToSlot", "SDL-1/FaceSouth & SDL-001/FaceSouth"),
-        ("SaveStateToSlot", "Keyboard/K & Keyboard/J & Keyboard/U"),
         ("SaveStateToSlot", "Keyboard/J & SDL-1/+RightTrigger"),
         ("SaveStateToSlot", "Keyboard/K & SDL-2/+RightTrigger"),
-        ("SaveStateToSlot", "Keyboard/K & SDL-1/+RightTrigger & Keyboard/U"),
         ("SaveStateToSlot", "SDL-0/-LeftX & SDL-00/+LeftX"),
         ("SaveStateToSlot", "Keyboard/K & SDL-1/FullRightTrigger"),
         ("SaveStateToSlot", "Keyboard/K & SDL-1/A"),
         ("SaveStateToSlot", "Keyboard/K & Keyboard/j"),
-        ("NextSaveStateSlot", "Keyboard/K & SDL-1/+RightTrigger"),
+        ("SaveStateToSlot", "Keyboard/K & Keyboard/U & SDL-0/-LeftX"),
+        ("SaveStateToSlot", "Keyboard/K & Keyboard/J & Keyboard/P"),
+        ("SaveStateToSlot", "Keyboard/K & Keyboard/J & SDL-1/FullRightTrigger"),
+        ("SaveStateToSlot", "Keyboard/K & Keyboard/J & Keyboard/K"),
+        ("SaveStateToSlot", "Keyboard/K & SDL-1/FaceSouth & SDL-001/FaceSouth"),
+        ("SaveStateToSlot", "Keyboard/K & SDL-0/-LeftX & SDL-00/+LeftX"),
+        (
+            "SaveStateToSlot",
+            "Keyboard/K & Keyboard/J & Keyboard/U & SDL-1/FaceSouth & SDL-1/+RightTrigger",
+        ),
+        ("NextSaveStateSlot", "Keyboard/K & SDL-1/+RightTrigger & Keyboard/U"),
     ],
 )
 def test_coop_joint_shortcut_exclusions_keep_output(source, tmp_path, shortcut, chord):
@@ -2092,6 +2100,65 @@ def test_coop_joint_shortcut_exclusions_keep_output(source, tmp_path, shortcut, 
     assert prepare_profile(source, destination, **_REVISION) == default
     output_lines = (destination / "PCSX2/inis/PCSX2.ini").read_text().splitlines()
     assert f"{shortcut} = {chord}" in output_lines
+
+
+@pytest.mark.parametrize(
+    ("shortcut", "chord", "members"),
+    [
+        (
+            "ResetVM",
+            "SDL-1/FaceSouth & SDL-0/LeftShoulder & SDL-0/RightShoulder",
+            "SDL-0/LeftShoulder (pad1/l1) and SDL-0/RightShoulder (pad1/r1) and "
+            "SDL-1/FaceSouth (pad2/cross)",
+        ),
+        (
+            "LoadBackupStateFromSlot",
+            "SDL-1/LeftShoulder & Keyboard/K & SDL-0/LeftShoulder & SDL-1/FaceSouth",
+            "Keyboard/K (pad1/cross) and SDL-0/LeftShoulder (pad1/l1) and "
+            "SDL-1/LeftShoulder (pad2/l1) and SDL-1/FaceSouth (pad2/cross)",
+        ),
+        (
+            "SaveStateToSlot",
+            "Keyboard/K & Keyboard/J & Keyboard/U",
+            "Keyboard/K (pad1/cross) and Keyboard/U (pad1/square) and "
+            "Keyboard/J (pad2/cross)",
+        ),
+        (
+            "SaveStateToSlot",
+            "Keyboard/K & SDL-1/+RightTrigger & Keyboard/U",
+            "Keyboard/K (pad1/cross) and Keyboard/U (pad1/square) and "
+            "SDL-1/+RightTrigger (pad2/r2)",
+        ),
+    ],
+)
+def test_coop_joint_long_shortcuts_refuse_before_writing(
+    source, tmp_path, shortcut, chord, members
+):
+    select_input_profile(source, "SyntheticSplit", "SCUS-97472_C19A374E.ini")
+    named = source / "inputprofiles/SyntheticSplit.ini"
+    named.parent.mkdir()
+    named.write_text(
+        "[Pad]\nUseProfileHotkeyBindings = true\n[Pad1]\nType = DualShock2\n"
+        "Cross = Keyboard/K\nSquare = Keyboard/U\n"
+        "L1 = SDL-0/LeftShoulder\nR1 = SDL-0/RightShoulder\n"
+        "[Pad2]\nType = DualShock2\nCross = Keyboard/J\nCross = SDL-1/FaceSouth\n"
+        "L1 = SDL-1/LeftShoulder\nR2 = SDL-1/+RightTrigger\n"
+        f"[Hotkeys]\nTogglePause = Keyboard/Pause\n{shortcut} = {chord}\n"
+    )
+    before = snapshot(source)
+    destination = tmp_path / "absent" / "private"
+    default = prepare_profile(source, destination, dry_run=True, **_REVISION)
+    with pytest.raises(ProfileError) as error:
+        prepare_profile(source, destination, **_COOP_OPTIONS)
+    assert str(error.value) == (
+        f"Co-op shortcut chord overlap: {members} complete "
+        f"Hotkeys/{shortcut} in the named input profile"
+    )
+    assert not destination.parent.exists()
+    assert prepare_profile(source, destination, **_REVISION) == default
+    copied = destination / "PCSX2/inputprofiles/SyntheticSplit.ini"
+    assert copied.read_bytes() == named.read_bytes()
+    assert snapshot(source) == before
 
 
 @pytest.mark.parametrize(
@@ -2156,6 +2223,7 @@ def test_coop_joint_axis_shortcuts_refuse_before_writing(
     assert snapshot(source) == before
 
 
+@pytest.mark.parametrize("extra_member", ["", " & Keyboard/U"])
 @pytest.mark.parametrize(
     ("main_extra", "game"),
     [
@@ -2165,14 +2233,16 @@ def test_coop_joint_axis_shortcuts_refuse_before_writing(
     ],
 )
 def test_coop_joint_axis_shortcut_disabled_or_shadowed(
-    source, tmp_path, main_extra, game
+    source, tmp_path, main_extra, game, extra_member
 ):
     ini = source / "inis/PCSX2.ini"
     ini.write_text(
-        ini.read_text().replace(
+        ini.read_text()
+        .replace(
             "[Hotkeys]\n",
-            "[Hotkeys]\nLoadStateFromSlot = Keyboard/K & SDL-1/+RightTrigger\n",
+            f"[Hotkeys]\nLoadStateFromSlot = Keyboard/K & SDL-1/+RightTrigger{extra_member}\n",
         )
+        .replace("Cross = Keyboard/K\n", "Cross = Keyboard/K\nSquare = Keyboard/U\n")
         + "[Pad2]\nType = DualShock2\nCross = Keyboard/J\nR2 = SDL-1/+RightTrigger\n"
         + main_extra
     )
