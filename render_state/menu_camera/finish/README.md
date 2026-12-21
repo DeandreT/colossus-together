@@ -214,6 +214,23 @@ the scope closes once even on uncertain work. Return immediately on helper
 failure so the pass holds without outer finish or submission. Neither
 receipt nor local closure grants authority or attests completion.
 
+### Optional fixed-camera shot pair
+
+Link `fixed_shot.c` and keep one zeroed `FixedShotHistory` with the serialized
+finish owner. Call `fixed_shot_late` once inside the actual `late_packets`
+callback; return immediately on failure. Keep the original sole SUBMIT, and
+keep any pause checks around it. After a confirmed begin, uncertain work
+closes once and stops the pass before outer finish or submission.
+
+`verify_fixed` independently identifies an unbroken rendered fixed shot and
+attests separate rights to the current binding and the compatible, completed
+preceding submission through last use. A cut starts a new, never-reused shot
+ID even on the same camera. Missing continuity or read rights skips pairing;
+pause, cutout, menu, and fallback frames do not seed it. Early copy leaves
+the acknowledgment readable until the next reservation, but neither it nor
+camera equality grants effect-read rights. The helper supplies no effect
+backend or live authority.
+
 ## Optional scheduler slots
 
 `menu_finish_slots_begin` admits one pass and runs the scene or records an

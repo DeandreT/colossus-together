@@ -29,6 +29,7 @@ HISTORY_SOURCES = (
     FINISH.with_name("view_history.c"),
     FINISH.with_name("fullscreen_pair.c"),
     FINISH.with_name("paused_history.c"),
+    FINISH.with_name("fixed_shot.c"),
     FINISH.with_name("copied_split.c"),
     FINISH.with_name("split_blend_packet.c"),
 )
