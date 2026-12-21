@@ -97,6 +97,38 @@ it. Frame adjacency and unchanged bindings are required on the next use.
 This helper neither owns the sample payload nor establishes native
 continuity or pixel history.
 
+### Optional copied split image
+
+Only a verified earlier copy can supply N's displayed image before N+1's
+split draws. In the real earlier-copy callback of `vh_slots_begin`, call
+`copied_split_capture` with the issued submission and lease, the frozen
+split surface, the verified window, and independent observations of the
+exact completed output. Start each scheduled pass with a fresh zeroed
+candidate and use it only if capture succeeds. On refusal, ignore the
+unchanged output; the copy and its acknowledgment are unaffected. Keep the
+owner, `ViewHistory`, and exact borrowed `MenuFinishSlots` alive through all
+uses. Discard the candidate before any of that storage ends or is reset,
+and never carry it into another pass. Do not reuse a content identity
+after writes, even at the same destination binding.
+
+In the actual `draw_view`, after `vh_begin_view` and before any read, pass
+that view's previous-slot result and fresh independent read evidence to
+`copied_split_view`. It checks the same owner's acknowledged earlier copy
+and active split view, CPU continuity, and live content and geometry.
+Supply the whole-image half-open bounds of **all** integer texels the
+consumer might read, including filter taps. The result describes the half
+at its whole-image pitch and gives the footprint in local coordinates.
+If the footprint is unknown or crosses the seam, omit the sample.
+
+The caller independently proves visibility, exact retained contents,
+exclusion from current draw targets and conflicting users, and safe
+lifetime through the actual last read, including queued work. It must
+also verify compatibility with the final displayed image, including any
+late overlays or HUD. Neither a display slot, source lease, copy
+acknowledgment nor CPU history confers these rights. This helper only
+returns numeric coordinates and never reads the image or acquires or
+releases storage.
+
 ### Optional consecutive-pause pair
 
 Link `fullscreen_pair.c` and `paused_history.c` for the optional paused
