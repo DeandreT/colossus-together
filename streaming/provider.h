@@ -112,8 +112,9 @@ uint32_t sp_predicate(void *, uint32_t x, uint32_t z, uint32_t layer,
                       uint32_t containing_x, uint32_t containing_z);
 /* After a submit or fallback invokes a possibly suspended batch, refresh
  * before the next keep decision even in solo P1. Refresh re-reads active
- * P2 and retains pre-batch, verified batch-return and refreshed interests
- * until the next successful sp_begin. Skipping refresh faults with SP_NO_ITERATION. */
+ * P2. Keep interests from every successful explicit sample, tileless submission,
+ * pre-batch plan and verified batch return survive until the next successful
+ * sp_begin. Skipping a required refresh faults with SP_NO_ITERATION. */
 void sp_refresh_keep(void *);
 /* A zero keep result alone does not authorize releasing any resource. */
 uint32_t sp_keep_record(void *, uint32_t record);

@@ -441,6 +441,22 @@ static int make_plan(sp_provider *p, const sp_batch_args *args)
     return 1;
 }
 
+static void remember_keep(sp_provider *p, int expose)
+{
+    uint32_t i;
+    if (!p->prior_keep_valid) {
+        for (i = 0; i < p->plan.cell_count; ++i)
+            p->prior_keep_p2[i] = p->plan.keep_p2[i];
+        p->prior_keep_valid = 1;
+        return;
+    }
+    for (i = 0; i < p->plan.cell_count; ++i) {
+        const uint8_t keep = p->prior_keep_p2[i] | p->plan.keep_p2[i];
+        p->prior_keep_p2[i] = keep;
+        if (expose) p->plan.keep_p2[i] = keep;
+    }
+}
+
 static void submit_plan(sp_provider *p)
 {
     su_tile_iterator it;
@@ -465,11 +481,9 @@ static void submit_plan(sp_provider *p)
         args.width = p->tile.width; args.height = p->tile.height;
         args.rounded_x = (uint32_t)p->actors[0].rounded_x; args.rounded_z = (uint32_t)p->actors[0].rounded_z;
         args.containing_x = (uint32_t)p->actors[0].containing_x; args.containing_z = (uint32_t)p->actors[0].containing_z;
-        if (!p->prior_keep_valid) {
-            for (i = 0; i < p->plan.cell_count; ++i)
-                p->prior_keep_p2[i] = p->plan.keep_p2[i];
-            p->prior_keep_valid = 1;
-        }
+        /* The first tile contributes its plan without changing the plan the
+         * admission callback saw. Earlier explicit samples may already exist. */
+        if (!p->keep_stale) remember_keep(p, 0);
         p->keep_stale = 1;
         p->active_batch = ++p->batch_sequence;
         p->active_iteration = p->iteration;
@@ -480,6 +494,8 @@ static void submit_plan(sp_provider *p)
         if (p->fault != SP_OK || !plan_epoch(p) || !collect_return_keep(p)) return;
     }
     if (tile_result != 0) { fault(p, SP_BATCH); return; }
+    /* An empty selection can still expose keep bits to the caller. */
+    if (!p->keep_stale) remember_keep(p, 1);
     p->submitted = 1;
 }
 
@@ -563,12 +579,7 @@ void sp_refresh_keep(void *ctx)
         }
         goto done;
     }
-    if (p->prior_keep_valid) {
-        for (i = 0; i < p->plan.cell_count; ++i) {
-            p->plan.keep_p2[i] |= p->prior_keep_p2[i];
-            p->prior_keep_p2[i] = p->plan.keep_p2[i];
-        }
-    }
+    remember_keep(p, 1);
     p->keep_stale = 0;
 done:
     p->busy = 0;

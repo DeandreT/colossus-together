@@ -555,6 +555,129 @@ static void original_selection(int fallback)
     assert(decision.calls == 1 && batch_calls == 4);
 }
 
+static void expect_keep(uint32_t x, uint32_t z, uint32_t keep)
+{
+    for (uint32_t layer = 0; layer < 2; ++layer) {
+        record(x, z, layer);
+        assert(sp_keep_record(&p, RECORD) == keep);
+        assert(p.fault == SP_OK);
+    }
+}
+
+static void unload_first_keep(int empty_submit)
+{
+    setup();
+    position(P2 + 0xa0, 40.2f, 40.2f);
+    descriptor(DESC1, RECTS1, 3, 40, 40, 2);
+    put(TABLE + cell(37, 40) * 24 + 16, DESC1);
+    sp_begin(&p);
+    sp_refresh_keep(&p);
+    expect_keep(37, 40, 1); /* Type-3 retention beyond the selection rectangle. */
+
+    put(S - 0x2c, empty_submit ? 0 : 1);
+    put(S - 0x28, 0); /* A supported force-path radius shrink. */
+    if (empty_submit) {
+        expected_decision(0, 0);
+        sp_fallback_checked(&p, decide_plan, &decision);
+        assert(p.submitted && !p.plan.desired_count && !decision.calls && !batch_calls);
+        expect_keep(37, 40, 1); /* No tile, so no refresh is required yet. */
+    }
+    sp_refresh_keep(&p);
+    expect_keep(37, 40, 1);
+    assert(!batch_calls && !p.keep_stale);
+    sp_begin(&p);
+    sp_refresh_keep(&p);
+    expect_keep(37, 40, 0);
+}
+
+static void empty_edge_keep(int fallback, int prior_refresh)
+{
+    const sp_batch_args args = {COORDS, 0, 59, 25, 1, 1, 60, 25, 59, 25};
+    setup();
+    position(GC + 0x340, 59.75f, 25.25f);
+    position(P2 + 0xa0, prior_refresh == 2 ? 57.25f : 59.75f, 25.25f);
+    put(S - 0x28, 0);
+    sp_begin(&p);
+    if (prior_refresh == 2) {
+        sp_refresh_keep(&p);
+        expect_keep(57, 25, 1); /* Nonzero history away from the edge. */
+        position(P2 + 0xa0, 59.75f, 25.25f);
+    }
+    if (prior_refresh) {
+        put(S - 0x2c, 0);
+        sp_refresh_keep(&p);
+        expect_keep(59, 25, 0); /* Initialize history without the edge bit. */
+        put(S - 0x2c, 1);
+    }
+    assert(p.actors[1].rounded_x == 60 && p.actors[1].containing_x == 59);
+
+    const uint32_t before = policy_calls;
+    expected_decision(0, 0);
+    checked(fallback, &args, decide_plan);
+    assert(p.fault == SP_OK && p.submitted && !p.keep_stale && !p.admission_denied);
+    assert(!p.plan.candidate_count && !p.plan.desired_count && policy_calls == before);
+    assert(!decision.calls && !batch_calls);
+    expect_keep(59, 25, 1); /* Retention includes the column selection omits. */
+
+    put(S - 0x2c, 0);
+    sp_refresh_keep(&p);
+    expect_keep(59, 25, 1);
+    expect_keep(57, 25, prior_refresh == 2);
+    sp_begin(&p);
+    sp_refresh_keep(&p);
+    expect_keep(59, 25, 0);
+    expect_keep(57, 25, 0);
+    assert(!decision.calls && !batch_calls && policy_calls == before);
+}
+
+static void checked_keep_history(void)
+{
+    sp_config c = setup();
+    c.batch = verified_batch;
+    assert(sp_init(&p, &c));
+    position(P2 + 0xa0, 40.2f, 40.2f);
+    sp_begin(&p);
+    sp_refresh_keep(&p);
+    expect_keep(37, 40, 1);
+    put(S - 0x28, 0);
+    position(P2 + 0xa0, 50.2f, 50.2f);
+    sp_refresh_keep(&p);
+    expect_keep(50, 50, 1);
+    position(P2 + 0xa0, 45.25f, 30.25f);
+    sp_refresh_keep(&p);
+    expect_keep(45, 30, 1);
+    expect_keep(37, 40, 1);
+    expect_keep(50, 50, 1);
+    expect_keep(42, 30, 0);
+
+    put(S - 0x28, 2); /* Observe additional interest in the actual dispatch plan. */
+    expected_decision(72, 1);
+    action = 7; /* Existing synthetic movement during the batch. */
+    sp_fallback_checked(&p, decide_plan, &decision);
+    assert(p.fault == SP_OK && p.submitted && p.keep_stale && decision.calls == 1);
+    assert(batch_calls && decision.seen == 72);
+    assert(!decision.approved.keep_p2[cell(37, 40)]);
+    assert(!decision.approved.keep_p2[cell(50, 50)]);
+    assert(decision.approved.desired[cell(37, 40)] == SU_NONE);
+    assert(decision.approved.keep_p2[cell(42, 30)] == SU_KEEP_BOTH);
+
+    position(P2 + 0xa0, 50.2f, 40.2f);
+    sp_refresh_keep(&p);
+    expect_keep(37, 40, 1); /* Explicit pre-batch refresh. */
+    expect_keep(50, 50, 1); /* Independent intermediate explicit sample. */
+    expect_keep(42, 30, 1); /* First tile's selection, outside earlier samples. */
+    expect_keep(48, 30, 1); /* Verified batch-return sample. */
+    expect_keep(50, 40, 1); /* Explicit post-batch refresh. */
+    expect_keep(55, 55, 0);
+    sp_begin(&p);
+    sp_refresh_keep(&p);
+    expect_keep(37, 40, 0);
+    expect_keep(50, 50, 0);
+    expect_keep(42, 30, 0);
+    expect_keep(48, 30, 0);
+    expect_keep(50, 40, 1);
+}
+
 static void refused(int fallback, sp_admit_plan decide, int answer)
 {
     setup();
@@ -758,7 +881,12 @@ int main(void)
     logical_execution_scope(); failures();
     original_selection(0);
     original_selection(1);
+    unload_first_keep(0);
+    unload_first_keep(1);
+    checked_keep_history();
     for (int fallback = 0; fallback <= 1; ++fallback) {
+        for (int prior_refresh = 0; prior_refresh <= 2; ++prior_refresh)
+            empty_edge_keep(fallback, prior_refresh);
         refused(fallback, decide_plan, 0);
         refused(fallback, decide_plan, -1);
         refused(fallback, decide_plan, 2);
