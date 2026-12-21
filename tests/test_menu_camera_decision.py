@@ -55,11 +55,12 @@ def test_menu_camera_host(tmp_path, sanitize, sources):
     if sys.platform == "linux" and (FINISH_TEST in sources or (HUD_TEST in sources and not sanitize)):
         flags += ["-fPIE", "-pie"]
 
+    finish_geometry = (SHADOW_GEOMETRY,) if FINISH_TEST in sources else ()
     executable = tmp_path / "test-menu-camera"
     linked_sources = (*sources, *BANK_SOURCES) if FINISH_TEST in sources else sources
     subprocess.run(
         [compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", *flags,
-         *INCLUDES, *map(str, linked_sources), "-o", str(executable)],
+         *INCLUDES, *map(str, (*linked_sources, *finish_geometry)), "-o", str(executable)],
         check=True,
     )
     result = subprocess.run([str(executable)], check=False, env=env)

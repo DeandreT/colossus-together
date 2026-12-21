@@ -91,6 +91,28 @@ a skipped scene that may have accrued UI packets. Abandon a missed slot
 explicitly; without completion or abandonment the caller stays reserved.
 Stale, duplicate and out-of-order calls cannot issue work or advance it.
 
+### Full fade before UI
+
+An affirmative skip takes no camera and does not restore the ordinary
+shadow banks. Before staging the first UI or fade packet, prove that its
+actual context has full coverage. An independently owned full context may
+bypass the ordinary banks entirely; verify its targets, viewport, scissor
+and packet bindings without relying on the skipped scene.
+
+If the builder uses the ordinary banks, qualify that slot, exact prior
+completion, live bindings, and exclusive access before using them. Obtain
+independent full dimensions and color/depth targets for both banks and
+both contexts in each. If repair is needed, `mcd_rebuild_fade_geometry`
+computes the numbers from an exact post-drain read marked
+`MCD_EV_FADE_SKIPPED`; only the owning adapter can apply them. Read back the
+actual banks with a newer sequence and check `mcd_check_fade_geometry`
+before UI. Verify frame, incarnation, publication and the builder's
+actual context against the reserved pass throughout. Neither helper
+changes the dirty marker, scene approval or publication. If proof is
+missing, abandon the pass before staging. Keep the independent LATE
+packet/context check before the one outer finish. A later fullscreen
+scene still needs its own decision and fresh bank confirmations.
+
 ## Optional shared render-state bank
 
 If independent UI can observe banked values, complete

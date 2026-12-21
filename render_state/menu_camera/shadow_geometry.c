@@ -57,28 +57,34 @@ static int bank_matches(const McdEvidence *ev, const McdShadowBankExpectation *e
     return 1;
 }
 
-int mcd_rebuild_fullscreen_geometry(const McdEvidence *post_drain,
-                                    const McdShadowExpectation *expected,
-                                    uint32_t expected_bank_mask,
-                                    const McdShadowRead *observed, McdShadowRebuild *out)
+static int distinct_bindings(const McdShadowExpectation *expected)
+{
+    return expected && expected->bank[0].binding_id != 0u && expected->bank[1].binding_id != 0u &&
+           expected->bank[0].binding_id != expected->bank[1].binding_id;
+}
+
+static int healthy_geometry_evidence(const McdEvidence *ev, uint32_t fade_flag)
 {
     const uint32_t required = MCD_EV_FRAME_VALID | MCD_EV_IDENTITY_VALID |
                               MCD_EV_LIFECYCLE_VALID | MCD_EV_RENDER_STATE_OK;
-    if (!post_drain || !expected || !observed || !out ||
-        expected_bank_mask != MCD_SHADOW_ALL_BANKS_MASK ||
-        (post_drain->flags & required) != required ||
-        (post_drain->flags & (~MCD_EV_ALL_KNOWN_FLAGS | MCD_EV_FADE_SKIPPED)) != 0u ||
-        post_drain->frame_id == 0u || post_drain->evidence_seq == 0u ||
-        post_drain->identity_gen == 0u || post_drain->lifecycle_published > 1u ||
-        post_drain->shadow_local_dirty != 1u || post_drain->active_view_outside != 1u ||
-        post_drain->drain_error != 0u ||
-        expected->bank[0].binding_id == expected->bank[1].binding_id) return 0;
+    return ev && (ev->flags & required) == required &&
+           (ev->flags & ~MCD_EV_ALL_KNOWN_FLAGS) == 0u && (ev->flags & MCD_EV_FADE_SKIPPED) == fade_flag &&
+           ev->frame_id != 0u && ev->evidence_seq != 0u && ev->identity_gen != 0u &&
+           ev->lifecycle_published <= 1u && ev->active_view_outside == 1u && ev->drain_error == 0u;
+}
+
+static int rebuild_geometry(const McdEvidence *post_drain, uint32_t fade_flag,
+                            const McdShadowExpectation *expected, uint32_t expected_bank_mask,
+                            const McdShadowRead *observed, McdShadowRebuild *out)
+{
+    if (!healthy_geometry_evidence(post_drain, fade_flag) || !distinct_bindings(expected) ||
+        !observed || !out || post_drain->shadow_local_dirty != 1u ||
+        expected_bank_mask != MCD_SHADOW_ALL_BANKS_MASK) return 0;
 
     for (unsigned i = 0; i < MCD_SHADOW_BANKS; ++i) {
         const McdShadowBankExpectation *want = &expected->bank[i];
         const McdShadowBankRead *read = &observed->bank[i];
-        if (want->binding_id == 0u ||
-            !stamp_matches(&read->stamp, post_drain, want->binding_id) ||
+        if (!stamp_matches(&read->stamp, post_drain, want->binding_id) ||
             !valid_dimensions(want->width, want->height) ||
             !valid_dimensions(read->width, read->height)) return 0;
         for (uint32_t j = 0; j < MCD_SHADOW_CONTEXTS; ++j) {
@@ -111,6 +117,31 @@ int mcd_rebuild_fullscreen_geometry(const McdEvidence *post_drain,
     return 1;
 }
 
+int mcd_rebuild_fullscreen_geometry(const McdEvidence *post_drain,
+                                    const McdShadowExpectation *expected,
+                                    uint32_t expected_bank_mask,
+                                    const McdShadowRead *observed, McdShadowRebuild *out)
+{
+    return rebuild_geometry(post_drain, 0u, expected, expected_bank_mask, observed, out);
+}
+
+int mcd_rebuild_fade_geometry(const McdEvidence *post_drain, const McdShadowExpectation *expected,
+                             uint32_t expected_bank_mask, const McdShadowRead *observed,
+                             McdShadowRebuild *out)
+{
+    return rebuild_geometry(post_drain, MCD_EV_FADE_SKIPPED, expected, expected_bank_mask, observed, out);
+}
+
+static int geometry_matches(const McdEvidence *ev, const McdShadowExpectation *expected,
+                            const McdShadowRead *observed)
+{
+    if (!distinct_bindings(expected) || !observed) return 0;
+    for (unsigned i = 0; i < MCD_SHADOW_BANKS; ++i) {
+        if (!bank_matches(ev, &expected->bank[i], &observed->bank[i])) return 0;
+    }
+    return 1;
+}
+
 int mcd_confirm_fullscreen_geometry(McdEvidence *ev,
                                     const McdShadowExpectation *expected,
                                     const McdShadowRead *observed)
@@ -119,16 +150,20 @@ int mcd_confirm_fullscreen_geometry(McdEvidence *ev,
     ev->fullscreen_bank_seq[0] = 0u;
     ev->fullscreen_bank_seq[1] = 0u;
     const uint32_t required = MCD_EV_FRAME_VALID | MCD_EV_IDENTITY_VALID | MCD_EV_RENDER_STATE_OK;
-    if (!expected || !observed || (ev->flags & required) != required ||
+    if ((ev->flags & required) != required ||
         (ev->flags & MCD_EV_FADE_SKIPPED) != 0u || ev->shadow_local_dirty != 0u ||
         ev->frame_id == 0u || ev->evidence_seq == 0u || ev->identity_gen == 0u ||
-        expected->bank[0].binding_id == 0u || expected->bank[1].binding_id == 0u ||
-        expected->bank[0].binding_id == expected->bank[1].binding_id) return 0;
-
-    for (unsigned i = 0; i < MCD_SHADOW_BANKS; ++i) {
-        if (!bank_matches(ev, &expected->bank[i], &observed->bank[i])) return 0;
-    }
+        !geometry_matches(ev, expected, observed)) return 0;
     ev->fullscreen_bank_seq[0] = ev->evidence_seq;
     ev->fullscreen_bank_seq[1] = ev->evidence_seq;
     return 1;
+}
+
+int mcd_check_fade_geometry(const McdEvidence *ev, uint64_t after_evidence_seq,
+                           const McdShadowExpectation *expected, uint32_t expected_bank_mask,
+                           const McdShadowRead *observed)
+{
+    return healthy_geometry_evidence(ev, MCD_EV_FADE_SKIPPED) && ev->shadow_local_dirty <= 1u &&
+           ev->evidence_seq > after_evidence_seq && expected_bank_mask == MCD_SHADOW_ALL_BANKS_MASK &&
+           geometry_matches(ev, expected, observed);
 }

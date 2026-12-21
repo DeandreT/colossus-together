@@ -111,4 +111,23 @@ int mcd_confirm_fullscreen_geometry(
     const McdShadowExpectation *expected,
     const McdShadowRead *observed);
 
+/* Packet-only counterparts for an affirmative MCD_EV_FADE_SKIPPED frame.
+ * No camera is needed. Both require independent full-origin expectations
+ * for both banks and all four contexts, with the same completeness mask
+ * as the scene rebuild (zero targets are valid). The caller ties each
+ * coherent read to the exact reserved pass, live bindings and unchanged
+ * lifecycle and identity, and owns completion, lifetime and exclusion.
+ * The rebuild computes values only, leaving out unchanged on refusal. */
+int mcd_rebuild_fade_geometry(const McdEvidence *post_drain, const McdShadowExpectation *expected,
+                             uint32_t expected_bank_mask, const McdShadowRead *observed,
+                             McdShadowRebuild *out);
+
+/* Verify fresh actual readback before staging packets. after_evidence_seq
+ * is at least the last read before applying a repair (or the previous read
+ * when no write was needed). A still-set shadow_local_dirty is allowed;
+ * this does not attest scene readiness or update any evidence. */
+int mcd_check_fade_geometry(const McdEvidence *ev, uint64_t after_evidence_seq,
+                           const McdShadowExpectation *expected, uint32_t expected_bank_mask,
+                           const McdShadowRead *observed);
+
 #endif
