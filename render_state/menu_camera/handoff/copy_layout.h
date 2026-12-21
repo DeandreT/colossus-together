@@ -48,4 +48,40 @@ typedef enum {
 CopyRoute copy_layout_plan(const MchState *handoff, const MchSourceLease *lease,
                            const CopySurface *surface, CopySplitPlan *out);
 
+typedef enum {
+    COPY_FULL_FORMAT_UNKNOWN = 0,
+    COPY_FULL_FORMAT_CT32
+} CopyFullFormat;
+
+/* One complete, zero-origin surface, not a rectangle within a larger pitch.
+ * Page is in 8192-byte units; width, height and pitch are in pixels. */
+typedef struct {
+    CopyFullFormat format;
+    uint32_t page, width, height, pitch;
+} CopyFullImage;
+
+/* Freeze independently attested single-surface geometry and the intended
+ * destination with the exact acknowledged submission and layout binding. */
+typedef struct {
+    MchSubmission submitted;
+    CopyFullImage source, destination;
+} CopyFullSurface;
+
+/* Separately verified live destination for this issued lease and window.
+ * The caller keeps its binding, layout and exclusive access valid through
+ * the copy and maintains a safe display window. */
+typedef struct {
+    uint64_t submission_id, lease_id;
+    MchDisplayWindow window;
+    CopyFullImage image;
+} CopyFullDestination;
+
+/* window is the verified copy slot (the supplied destination in an early
+ * copy callback). Independently qualify the ordinary window as well.
+ * Inputs are immutable, with a separate non-overlapping output. Only
+ * FULLSCREEN or FADE_ONLY writes out. Neither route acquires rights. */
+CopyRoute copy_full_layout_plan(const MchState *, const MchSourceLease *, const CopyFullSurface *,
+                                const MchDisplayWindow *window, const CopyFullDestination *,
+                                CopyRectangle *out);
+
 #endif

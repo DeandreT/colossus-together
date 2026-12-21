@@ -980,6 +980,7 @@ static MenuFinishStatus run_early(EarlyFixture *e, int grant_present, uint32_t f
 
 #include "test_menu_split_bank.inc"
 #include "test_fade_geometry.inc"
+#include "test_full_copy.inc"
 
 static void early_success(void)
 {
@@ -1250,6 +1251,7 @@ int main(int argc, char **argv)
         refused_finishes();
         view_closure();
         refused_handoffs();
+        full_copy_cases();
         transitions();
         fade_geometry_cases();
         split_bank_cases();
@@ -1274,6 +1276,7 @@ int main(int argc, char **argv)
     (void)refused_finishes;
     (void)view_closure;
     (void)refused_handoffs;
+    (void)full_copy_cases;
     (void)transitions;
     (void)fade_geometry_cases;
     (void)split_bank_cases;

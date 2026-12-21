@@ -21,4 +21,21 @@ _Static_assert(_Alignof(CopyPacket) >= 16, "copy packet alignment");
 CopyRoute copy_packet_build(const MchState *handoff, const MchSourceLease *lease,
                             const CopySurface *surface, CopyPacket *out);
 
+enum { COPY_FULL_PACKET_BYTES = 96 };
+
+typedef struct {
+    _Alignas(16) uint8_t bytes[COPY_FULL_PACKET_BYTES];
+} CopyFullPacket;
+
+_Static_assert(sizeof(CopyFullPacket) == COPY_FULL_PACKET_BYTES, "full copy packet size");
+_Static_assert(_Alignof(CopyFullPacket) >= 16, "full copy packet alignment");
+
+/* Separate single-surface encoder; never a fallback from split. Only
+ * FULLSCREEN or FADE_ONLY writes the aligned, non-overlapping output in
+ * little-endian order. The exact issued lease and verified live destination
+ * must match the frozen surface and window. This formats data only. */
+CopyRoute copy_full_packet_build(const MchState *, const MchSourceLease *, const CopyFullSurface *,
+                                 const MchDisplayWindow *window, const CopyFullDestination *,
+                                 CopyFullPacket *out);
+
 #endif

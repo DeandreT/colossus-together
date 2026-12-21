@@ -90,6 +90,33 @@ It calls the layout helper and writes the 160-byte CT32 packet into a caller-own
 retain their meaning and leave the packet untouched. The caller must keep the
 output separate from the inputs and manage its storage and any subsequent use.
 
+### Single full surface
+
+`copy_full_layout_plan` and `copy_full_packet_build` are separate from the
+split path. At exact submission acknowledgment, retain the immutable
+`CopyFullSurface` only if the caller has independently identified one
+complete CT32 surface for the actual fullscreen scene or fade-only
+submission. Freeze its geometry and intended destination with the layout
+ID. Copy mode alone, contiguous split pages and the current frame cannot
+supply that proof. A skipped scene remains a fade-only submission.
+
+After the real handoff issues the prior lease, pass the verified display
+window and independently author a `CopyFullDestination` for that exact
+submission, lease and window. For early copy use the `MchDisplayWindow`
+supplied to its copy callback; separately verify the ordinary window in
+that route. The live destination must match the frozen destination, and
+both complete rectangles must be disjoint, in bounds, and use CT32 page
+alignment and pitch equal to width. The encoder emits one zero-origin,
+unscaled rectangle into a separate 96-byte packet aligned to 16 bytes. It preserves
+`COPY_ROUTE_FULLSCREEN` versus `COPY_ROUTE_FADE_ONLY`.
+
+The caller owns destination authorization, exclusive access, a safe display
+window, and retention of the exact prior contents through the confirmed
+last read. The helpers compare attestations; they neither acquire rights
+nor dispatch, acknowledge, or prove completion. On refusal, do not use
+the output or try another format as a fallback. The legacy 160-byte builder
+still leaves its output untouched for either full-surface outcome.
+
 ## Tests
 
 The host tests drive the menu-camera decision with synthetic proof objects.
