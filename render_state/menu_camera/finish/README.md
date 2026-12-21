@@ -69,6 +69,34 @@ The synthetic tests link the decision, handoff and late HUD. This caller has
 no runtime wiring and does not establish a native finish, dirty restore,
 graphics completion, or retention guarantee.
 
+## Optional per-view CPU history
+
+Link `view_history.c` and use `vh_finish_frame` or the `vh_slots_*` wrappers
+for every managed pass. Keep one zero-initialized `ViewHistory` per finish
+owner and two separate sample slots per view, of the caller's own type.
+In the actual split draw, use `vh_begin_view` before the first history read
+with freshly verified actor and private-camera incarnations and continuity.
+`VH_NO_SAMPLE` means reseed. Neither a view index nor a reused address is
+identity evidence. After the last CPU writer and while the same view is
+still verified, write the result into the returned slot and call
+`vh_stage_view`. Readers must finish before their slot can be reused.
+
+With the staged API, keep those slots protected across scheduler returns.
+The independent UI, late and copy slots do not read or promote them. If
+using the split bank, close it before any UI access to its ranges under
+the bank's own fence and ownership contract. The history samples and
+metadata stay outside the bank's ranges. Call `vh_interrupt` for a cut,
+reset, or unverified continuity (including during UI); abandon a missed
+slot or failed pre-UI restore through `vh_slots_abandon`.
+
+Only a fresh exact split acknowledgment with both results staged and
+`still_bound` revalidating the actual bindings and continuity promotes
+the pair. Initial same-pass `NOT_READY` preserves the previous pair.
+Fullscreen, fade-only, incomplete staging and terminal failures discard
+it. Frame adjacency and unchanged bindings are required on the next use.
+This helper neither owns the sample payload nor establishes native
+continuity or pixel history.
+
 ## Optional scheduler slots
 
 `menu_finish_slots_begin` admits one pass and runs the scene or records an
