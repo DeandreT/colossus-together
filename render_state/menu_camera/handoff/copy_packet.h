@@ -38,4 +38,16 @@ CopyRoute copy_full_packet_build(const MchState *, const MchSourceLease *, const
                                  const MchDisplayWindow *window, const CopyFullDestination *,
                                  CopyFullPacket *out);
 
+/* Opt-in split-only check. The independently verified window and destination
+ * must name the exact issued submission and retained lease, and the full
+ * CT32 destination (both halves) must match the frozen surface, with pitch
+ * equal to width. All refusals return REJECTED without writing.
+ * As above, supply separate aligned writable storage and coherent immutable
+ * inputs. The caller owns exclusive access, scanout safety, suppression and
+ * retention through completion. This establishes no rights and neither
+ * issues nor acknowledges a copy. */
+CopyRoute copy_split_packet_build_checked(const MchState *, const MchSourceLease *,
+                                          const CopySurface *, const MchDisplayWindow *,
+                                          const CopyFullDestination *, CopyPacket *out);
+
 #endif

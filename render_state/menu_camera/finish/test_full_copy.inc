@@ -80,6 +80,56 @@ static void full_copy_rejections(const FullCopyFixture *f, const MchSourceLease 
     }
 }
 
+static void reject_checked_split(const MchState *handoff, const MchSourceLease *lease,
+                                 const CopySurface *surface, const MchDisplayWindow *window,
+                                 const CopyFullDestination *authorized)
+{
+    struct {
+        unsigned char before[16];
+        CopyPacket packet;
+        unsigned char after[16];
+    } out, untouched;
+    MchState issued;
+    memcpy(&issued, handoff, sizeof issued);
+    memset(&out, 0xa5, sizeof out);
+    memcpy(&untouched, &out, sizeof untouched);
+    assert(copy_split_packet_build_checked(handoff, lease, surface, window, authorized,
+                                           &out.packet) == COPY_ROUTE_REJECTED);
+    assert(memcmp(&out, &untouched, sizeof out) == 0);
+    assert(memcmp(handoff, &issued, sizeof issued) == 0);
+}
+
+static void checked_split_rejections(const FullCopyFixture *f, const MchSourceLease *lease,
+                                     const MchDisplayWindow *window)
+{
+    const MchState *handoff = &f->finish.state.handoff;
+    const CopyFullDestination *authorized = &f->authorized;
+    reject_checked_split(handoff, lease, &f->split, NULL, authorized);
+    reject_checked_split(handoff, lease, &f->split, window, NULL);
+    assert(copy_split_packet_build_checked(handoff, lease, &f->split, window, authorized,
+                                           NULL) == COPY_ROUTE_REJECTED);
+
+    enum { BINDING, INCARNATION, WINDOW, NO_WINDOW, LEASE, SUBMISSION, FORMAT,
+           PITCH, WIDTH, HEIGHT };
+    for (unsigned fault = BINDING; fault <= HEIGHT; ++fault) {
+        CopyFullDestination bad = *authorized;
+        MchDisplayWindow current = *window;
+        switch (fault) {
+        case BINDING: ++bad.window.binding_id; break;
+        case INCARNATION: ++bad.window.incarnation; break;
+        case WINDOW: ++bad.window.window_id; break;
+        case NO_WINDOW: bad.window.window_id = current.window_id = 0; break;
+        case LEASE: ++bad.lease_id; break;
+        case SUBMISSION: ++bad.submission_id; break;
+        case FORMAT: bad.image.format = COPY_FULL_FORMAT_UNKNOWN; break;
+        case PITCH: bad.image.pitch += 64; break;
+        case WIDTH: bad.image.width -= 64; break;
+        case HEIGHT: bad.image.height /= 2; break;
+        }
+        reject_checked_split(handoff, lease, &f->split, &current, &bad);
+    }
+}
+
 static uint32_t format_prior_copy(FullCopyFixture *f, const MchSubmission *prior,
                                   const MchSourceLease *lease, const MchDisplayWindow *window)
 {
@@ -92,12 +142,24 @@ static uint32_t format_prior_copy(FullCopyFixture *f, const MchSubmission *prior
         assert(f->copied == COPY_ROUTE_SPLIT);
         assert(split_packet.bytes[0] == 9 && split_packet.bytes[16] == 8 &&
                split_packet.bytes[88] == 0x53 && split_packet.bytes[152] == 0x53);
+        if (f->mismatch) {
+            /* The legacy layout is valid, but the live window authorizes page 112. */
+            assert(f->split.destination_page == 0 && f->authorized.image.page == 112);
+            reject_checked_split(handoff, lease, &f->split, window, &f->authorized);
+            return 0;
+        }
+        CopyPacket checked;
+        assert(copy_split_packet_build_checked(handoff, lease, &f->split, window,
+                                               &f->authorized, &checked) == COPY_ROUTE_SPLIT);
+        assert(memcmp(&checked, &split_packet, sizeof checked) == 0);
+        checked_split_rejections(f, lease, window);
         const CopyFullSurface incompatible = {*prior, full_image(224), full_image(0)};
         reject_full_copy(handoff, lease, &incompatible, window, &f->authorized);
     } else {
         const CopyRoute expected = prior->build == MCH_BUILD_FULLSCREEN ? COPY_ROUTE_FULLSCREEN : COPY_ROUTE_FADE_ONLY;
         assert(copy_packet_build(handoff, lease, &f->split, &split_packet) == expected);
         assert(memcmp(&untouched, &split_packet, sizeof untouched) == 0);
+        reject_checked_split(handoff, lease, &f->split, window, &f->authorized);
         FullCopyCanary out, before;
         memset(&out, 0xa5, sizeof out);
         memcpy(&before, &out, sizeof before);
@@ -167,7 +229,7 @@ static MchSubmitResult full_copy_submit(void *user, const MchSubmission *attempt
     return MCH_SUBMITTED;
 }
 
-static void full_copy_flow(int early, int mismatch)
+static void full_copy_flow(int early, uint64_t mismatch_frame)
 {
     FullCopyFixture f = {0};
     Fixture *s = &f.finish;
@@ -186,8 +248,8 @@ static void full_copy_flow(int early, int mismatch)
         f.window = (MchDisplayWindow){70, 71, frame};
         f.authorized = (CopyFullDestination){s->submitted.submission_id, s->submitted.submission_id + 600,
                                              f.window, full_image(0)};
-        f.mismatch = mismatch && frame == 3;
-        if (f.mismatch) f.authorized.image.page = 8; /* Valid geometry, wrong authorized binding. */
+        f.mismatch = frame == mismatch_frame;
+        if (f.mismatch) f.authorized.image.page = frame == 2 ? 112 : 8;
         const MchEarlyCopyGrant grant = {frame, s->evidence.identity_gen, s->submitted.submission_id,
             {s->submitted.submission_id, f.authorized.lease_id, s->submitted.copy}, f.window, 1};
         const MenuEarlyCopy early_copy = {frame > 1 ? &grant : NULL, full_early_verify, full_early_copy};
@@ -216,7 +278,7 @@ static void full_copy_flow(int early, int mismatch)
             } else assert(!s->used);
         }
         if (f.mismatch) {
-            assert(s->state.handoff.phase == MCH_AWAIT_COPY && s->submitted.frame_id == 2);
+            assert(s->state.handoff.phase == MCH_AWAIT_COPY && s->submitted.frame_id == frame - 1);
             expect_next_held(s, &calls);
             return;
         }
@@ -239,6 +301,7 @@ static void full_copy_cases(void)
 {
     for (int early = 0; early <= 1; ++early) {
         full_copy_flow(early, 0);
-        full_copy_flow(early, 1);
+        full_copy_flow(early, 2);
+        full_copy_flow(early, 3);
     }
 }

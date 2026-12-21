@@ -90,6 +90,17 @@ It calls the layout helper and writes the 160-byte CT32 packet into a caller-own
 retain their meaning and leave the packet untouched. The caller must keep the
 output separate from the inputs and manage its storage and any subsequent use.
 
+The split-only `copy_split_packet_build_checked` also requires fresh,
+independent destination proof for the issued submission, retained lease and
+display window. Verify the ordinary window separately; for early copy use the
+window supplied to the callback and ensure the later copy is suppressed. The
+proof must match the frozen whole CT32 image, including both halves and pitch
+equal to width. On refusal, do not submit the copy or fall back.
+
+The caller owns safe scanout, exclusive access, and retention of the source,
+destination and packet through their last use. Encoding grants no rights and
+does not submit, confirm completion or authorize reads.
+
 ### Single full surface
 
 `copy_full_layout_plan` and `copy_full_packet_build` are separate from the

@@ -44,6 +44,12 @@ static void put_rectangle(uint8_t *packet, const CopyRectangle *view)
     put_quadword(packet + 48, GS_LOCAL_TO_LOCAL, GS_TRXDIR);
 }
 
+static void put_split_packet(CopyPacket *out, const CopySplitPlan *plan)
+{
+    put_copy_header(out->bytes, 8);
+    for (unsigned i = 0; i < 2; ++i) put_rectangle(out->bytes + 32 + 64 * i, &plan->view[i]);
+}
+
 CopyRoute copy_packet_build(const MchState *handoff, const MchSourceLease *lease,
                             const CopySurface *surface, CopyPacket *out)
 {
@@ -53,9 +59,32 @@ CopyRoute copy_packet_build(const MchState *handoff, const MchSourceLease *lease
     const CopyRoute route = copy_layout_plan(handoff, lease, surface, &plan);
     if (route != COPY_ROUTE_SPLIT) return route;
 
-    put_copy_header(out->bytes, 8);
-    for (unsigned i = 0; i < 2; ++i) put_rectangle(out->bytes + 32 + 64 * i, &plan.view[i]);
+    put_split_packet(out, &plan);
     return route;
+}
+
+CopyRoute copy_split_packet_build_checked(const MchState *handoff, const MchSourceLease *lease,
+                                          const CopySurface *surface, const MchDisplayWindow *window,
+                                          const CopyFullDestination *destination, CopyPacket *out)
+{
+    CopySplitPlan plan;
+    if (!out || !window || !destination ||
+        copy_layout_plan(handoff, lease, surface, &plan) != COPY_ROUTE_SPLIT)
+        return COPY_ROUTE_REJECTED;
+
+    const CopyFullImage *image = &destination->image;
+    if (destination->submission_id != lease->submission_id || destination->lease_id != lease->lease_id ||
+        !window->binding_id || !window->incarnation || !window->window_id ||
+        destination->window.binding_id != window->binding_id ||
+        destination->window.incarnation != window->incarnation ||
+        destination->window.window_id != window->window_id ||
+        image->format != COPY_FULL_FORMAT_CT32 || image->page != surface->destination_page ||
+        image->width != surface->width || image->height != surface->height ||
+        image->pitch != surface->width)
+        return COPY_ROUTE_REJECTED;
+
+    put_split_packet(out, &plan);
+    return COPY_ROUTE_SPLIT;
 }
 
 CopyRoute copy_full_packet_build(const MchState *handoff, const MchSourceLease *lease,
