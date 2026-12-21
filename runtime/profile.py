@@ -439,6 +439,21 @@ def _pause_entries(config, filename, alternatives):
     return entries
 
 
+def _disable_pine(config, filename):
+    # A continuation can be a separate setting to SimpleIni. Do not rely on
+    # ConfigParser's interpretation of a copied file with such ambiguity.
+    try:
+        entries = _pause_entries(config, filename, {})
+    except ProfileError as exc:
+        raise ProfileError(f"Cannot disable PINE safely in {filename}: {exc}") from exc
+    if any(value.startswith("<<<") for values in entries.values() for value in values):
+        raise ProfileError(f"Cannot disable PINE safely in {filename}: multiline INI value")
+    for section in config.sections():
+        for key in config[section]:
+            if key.casefold() == "enablepine":
+                config.set(section, key, "false")
+
+
 def _pcsx2_bool(value):
     # INISettingsInterface calls StringUtil::FromChars<bool>, which compares
     # using the input length and tests true first, even for an empty value.
@@ -846,6 +861,7 @@ def prepare_profile(
     dry_run=False,
     check_coop_bindings=False,
     check_coop_sticks=False,
+    enable_pine=True,
 ):
     """Return a JSON-safe manifest with source and copied-file SHA-256 hashes.
 
@@ -855,10 +871,13 @@ def prepare_profile(
     ``selected_crc`` requires ``selected_serial`` and selects one revision.
     ``check_coop_bindings`` checks configured Pad1/Pad2 inputs for that revision.
     ``check_coop_sticks`` also requires complete, independent stick directions.
+    ``enable_pine=False`` disables PINE in the generated settings.
     No source files, running processes, Steam settings, or remote assets change.
     """
     if type(pine_slot) is not int or not 1 <= pine_slot <= 65535:
         raise ProfileError("PINE slot must be an integer in 1..65535")
+    if type(enable_pine) is not bool:
+        raise ProfileError("enable_pine must be a bool")
     if type(renderer) is not int or renderer < 0:
         raise ProfileError("Renderer must be a nonnegative integer")
     check_coop_bindings = check_coop_bindings or check_coop_sticks
@@ -1034,6 +1053,8 @@ def prepare_profile(
             }
             if key.casefold() in overrides:
                 config.set(section, key, overrides[key.casefold()])
+    if not enable_pine:
+        _disable_pine(config, "PCSX2.ini")
     add(Path("inis") / "PCSX2.ini", _dump(config, base_alternatives))
     if copy_source_settings:
         for entry in sorted((root / "inis").iterdir()):
@@ -1067,6 +1088,8 @@ def prepare_profile(
                         }
                         if key.casefold() in controls:
                             extra.set(section, key, controls[key.casefold()])
+                if not enable_pine:
+                    _disable_pine(extra, entry.name)
                 add(Path("inis") / entry.name, _dump(extra))
     base_entries = _pause_entries(config, "PCSX2.ini", base_alternatives)
     selected_games = []
@@ -1079,6 +1102,8 @@ def prepare_profile(
         ):
             game, alternatives = _inline_ini(read(entry), game_settings=True)
             filename = _game_input_profile(game)
+            if not enable_pine:
+                _disable_pine(game, entry.name)
             if filename is not None and filename not in profiles:
                 data = read(input_dir / filename)
                 profiles[filename] = data, _validate_input_profile(data, filename)
@@ -1226,6 +1251,10 @@ def main():
     parser.add_argument("source_root")
     parser.add_argument("destination_parent")
     parser.add_argument("--pine-slot", type=int, default=28124)
+    parser.add_argument(
+        "--no-pine", dest="enable_pine", action="store_false",
+        help="Disable PINE in the generated settings",
+    )
     parser.add_argument("--renderer", type=int, default=14)
     parser.add_argument("--selected-serial")
     parser.add_argument(
@@ -1258,6 +1287,7 @@ def main():
             dry_run=args.dry_run,
             check_coop_bindings=args.check_coop_bindings,
             check_coop_sticks=args.check_coop_sticks,
+            enable_pine=args.enable_pine,
         )
     except (ProfileError, OSError) as exc:
         parser.exit(2, f"Profile not prepared: {exc}\n")

@@ -128,6 +128,16 @@ If neither exists, it checks the main settings for the selected target.
 The manifest records the pair. `--selected-serial` alone is a multi-revision
 copy and does not validate a specific target CRC.
 
+Use `--no-pine` (Python: `enable_pine=False`) to write `EnablePINE = false`
+in the main INI and disable existing PINE enable entries in copied extra
+and game settings. This includes every copied revision of a selected serial.
+Named input profiles have no supported PINE setting; the option does not
+change their bytes beyond normal pause processing. Ambiguous INI syntax
+that could hide an override is refused before writing. PINE remains enabled
+in the main INI by default, and the slot is still validated. This changes
+the generated PINE setting only, not HostFs, SDL, or process isolation.
+Use a separate destination to change this option on an existing profile.
+
 For PCSX2 v2.8.2, it reserves standalone `Keyboard/Pause` for `TogglePause`
 for matching selected game configurations, or for the main INI if none applies.
 An enabled named profile owns the hotkey map; otherwise game bindings take

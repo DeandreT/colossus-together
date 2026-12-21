@@ -75,6 +75,151 @@ def test_copies_preserves_original_and_rewrites_all_folders(source, tmp_path):
     assert json.loads((destination / "profile-manifest.json").read_text()) == manifest
 
 
+def test_no_pine_crc_only_keyboard_diagnostic(source, tmp_path, monkeypatch, capsys):
+    (source / "bios/test.bin").unlink()
+    (source / "memcards/card.ps2").unlink()
+    (source / "inis/PCSX2.ini").write_text(
+        "[UI]\nSettingsVersion = 1\n"
+        "[EmuCore]\nEnablePINE = true\nHostFs = false\n"
+        "[InputSources]\nSDL = false\n"
+        "[Logging]\nEnableFileLogging = true\nEnableIOPConsole = true\n"
+    )
+    game = source / "gamesettings/F951389A.ini"
+    game.write_text("[EmuCore]\nInputProfileName = KeyboardOnly\nEnablePINE = true\n")
+    profile = source / "inputprofiles/KeyboardOnly.ini"
+    profile.parent.mkdir()
+    directions = ("LUp", "LDown", "LLeft", "LRight", "RUp", "RDown", "RLeft", "RRight")
+    text = (
+        "[Pad]\nUseProfileHotkeyBindings = true\n"
+        "[Hotkeys]\nTogglePause = Keyboard/Pause\n"
+    )
+    for port, keys in enumerate(("ABCDEFGH", "IJKLMNOP"), 1):
+        text += f"[Pad{port}]\nType = DualShock2\n" + "".join(
+            f"{direction} = Keyboard/{key}\n"
+            for direction, key in zip(directions, keys, strict=True)
+        )
+    profile.write_bytes(text.replace("\n", "\r\n").encode())
+    before = snapshot(source)
+    dest = tmp_path / "new" / "private"
+    args = [
+        "runtime.profile", str(source), str(dest), "--selected-serial", "DIAG-22",
+        "--selected-crc", "F951389A", "--check-coop-sticks", "--no-pine",
+    ]
+    monkeypatch.setattr(sys, "argv", args + ["--dry-run"])
+    main()
+    expected = json.loads(capsys.readouterr().out)
+    assert not dest.parent.exists()
+    monkeypatch.setattr(sys, "argv", args)
+    main()
+    assert json.loads(capsys.readouterr().out) == expected
+    private = dest / "PCSX2"
+    ini = load(private / "inis/PCSX2.ini")
+    assert ini["UI"]["SettingsVersion"] == "1"
+    assert ini["EmuCore"]["EnablePINE"] == ini["EmuCore"]["HostFs"] == "false"
+    assert ini["InputSources"]["SDL"] == "false"
+    assert dict(ini["Logging"]) == {"enablefilelogging": "true", "enableiopconsole": "true"}
+    assert load(private / "gamesettings/F951389A.ini")["EmuCore"]["EnablePINE"] == "false"
+    assert (private / "inputprofiles/KeyboardOnly.ini").read_bytes() == profile.read_bytes()
+    assert not list((private / "bios").iterdir()) and not list((private / "memcards").iterdir())
+    assert snapshot(source) == before
+    written = snapshot(dest)
+    assert prepare_profile(
+        source, dest, selected_serial="DIAG-22", selected_crc="f951389a",
+        check_coop_sticks=True, enable_pine=False,
+    ) == expected
+    assert snapshot(dest) == written
+
+
+def test_no_pine_rewrites_aliases_extras_and_every_copied_serial_revision(source, tmp_path):
+    ini = source / "inis/PCSX2.ini"
+    ini.write_text(ini.read_text().replace(
+        "[EmuCore]\nEnablePINE = false", "[ eMUcORE ]\neNaBlEpInE = true"
+    ).replace("Cross = Keyboard/K\n", "Cross = Keyboard/K\nCross = Keyboard/J\n"))
+    (source / "inis/Extra.ini").write_text(
+        "[EmuCore]\nEnablePINE = true\neNaBlEpInE = false\nKeep = original\n"
+    )
+    serial = "DIAG-22"
+    games = [f"{serial}{suffix}.ini" for suffix in ("", "_F951389A", "_11223344", "_aabbccdd")]
+    for name in games:
+        (source / "gamesettings" / name).write_text(
+            "[EMuCore]\neNaBlEpInE = true\n[Pad1]\nCross = Keyboard/M\nCross = Keyboard/N\n"
+        )
+    before = snapshot(source)
+    destination = tmp_path / "private"
+    manifest = prepare_profile(source, destination, selected_serial=serial, enable_pine=False)
+    private = destination / "PCSX2"
+    main_ini = (private / "inis/PCSX2.ini").read_text()
+    assert "[ eMUcORE ]\neNaBlEpInE = false" in main_ini
+    assert "[EmuCore]\nEnablePINE = false" in main_ini
+    extra = (private / "inis/Extra.ini").read_text()
+    assert "EnablePINE = false\neNaBlEpInE = false\nKeep = original" in extra
+    for name in games:
+        written = (private / "gamesettings" / name).read_text()
+        assert "eNaBlEpInE = false" in written
+        assert "Cross = Keyboard/M\nCross = Keyboard/N" in written
+    assert "Cross = Keyboard/K\nCross = Keyboard/J" in main_ini
+    assert "selected_serial" not in manifest and "selected_crc" not in manifest
+    assert snapshot(source) == before
+
+
+def test_no_pine_canonical_selected_game_with_minimal_main(source, tmp_path):
+    folder = source / "gamesettings"
+    (folder / "DIAG-22_F951389A.ini").write_text("[EmuCore]\nEnablePINE = true\n")
+    (folder / "F951389A.ini").write_text("[EmuCore]\nEnablePINE = true\n")
+    dest = tmp_path / "private"
+    prepare_profile(source, dest, selected_serial="DIAG-22", selected_crc="F951389A",
+                    enable_pine=False, copy_source_settings=False)
+    private = dest / "PCSX2"
+    assert load(private / "inis/PCSX2.ini")["EmuCore"]["enablepine"] == "false"
+    assert "EnablePINE = false" in (private / "gamesettings/DIAG-22_F951389A.ini").read_text()
+    assert not (private / "gamesettings/F951389A.ini").exists()
+
+
+@pytest.mark.parametrize(
+    ("filename", "data", "error"),
+    [
+        ("Extra.ini", "[EmuCore]\nOther = value\n    EnablePINE = true\n", "Cannot disable PINE safely"),
+        ("Extra.ini", "[EmuCore]\nOther = <<<END\n", "multiline INI value"),
+        ("PCSX2.ini", "[ emuCORE ]\nenablepine = true\n", "Ambiguous INI setting"),
+    ],
+)
+def test_no_pine_refuses_ambiguous_settings_before_writing(source, tmp_path, filename, data, error):
+    ini = source / "inis" / filename
+    ini.write_text((ini.read_text() if ini.exists() else "") + data)
+    dest = tmp_path / "absent" / "private"
+    with pytest.raises(ProfileError, match=error):
+        prepare_profile(source, dest, enable_pine=False)
+    assert not dest.parent.exists()
+
+
+@pytest.mark.parametrize("value", [0, 1, None, "false"])
+def test_enable_pine_requires_a_bool(source, tmp_path, value):
+    dest = tmp_path / "absent" / "private"
+    with pytest.raises(ProfileError, match="enable_pine must be a bool"):
+        prepare_profile(source, dest, enable_pine=value)
+    assert not dest.parent.exists()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_toggling_pine_preserves_prior_profile_and_private_data(source, tmp_path, enabled):
+    dest = tmp_path / "private"
+    manifest = prepare_profile(source, dest, pine_slot=28125, enable_pine=enabled)
+    ini = load(dest / "PCSX2/inis/PCSX2.ini")
+    assert ini["EmuCore"]["enablepine"] == str(enabled).lower()
+    assert ini["EmuCore"]["pineslot"] == "28125"
+    if enabled:
+        assert prepare_profile(source, dest, pine_slot=28125) == manifest
+    card = dest / "PCSX2/memcards/card.ps2"
+    card.write_bytes(b"private synthetic progress")
+    before = snapshot(dest)
+    with pytest.raises(ProfileError, match="Existing profile differs"):
+        prepare_profile(source, dest, pine_slot=28125, enable_pine=not enabled)
+    assert snapshot(dest) == before
+    with pytest.raises(ProfileError, match="PINE slot must be an integer"):
+        prepare_profile(source, tmp_path / "absent", pine_slot=True, enable_pine=False)
+    assert not (tmp_path / "absent").exists()
+
+
 def test_idempotent_without_writes_then_preserves_modified_progress(source, tmp_path):
     destination = tmp_path / "private"
     manifest = prepare_profile(source, destination)
