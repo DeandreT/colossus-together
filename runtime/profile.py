@@ -496,7 +496,8 @@ def _coop_input_key(part):
     return None
 
 
-def _check_coop_shortcuts(inputs, hotkey_layers):
+def _check_coop_shortcuts(pad1, pad2, hotkey_layers):
+    inputs = pad1 | pad2
     for shortcut in _COOP_STATE_SHORTCUTS:
         setting = ("hotkeys", shortcut.lower())
         for source, entries in hotkey_layers:
@@ -504,13 +505,30 @@ def _check_coop_shortcuts(inputs, hotkey_layers):
             if not values:
                 continue
             for value in values:
-                # Only a supported standalone input matches here. Unlike pad
-                # handlers, a hotkey chord does not fire on a member alone.
                 key = _coop_input_key(value)
                 if location := inputs.get(key):
                     raise ProfileError(
                         f"Co-op shortcut overlap: {key} is mapped to {location} "
                         f"and Hotkeys/{shortcut} in the {source}"
+                    )
+
+                parts = value.split("&")
+                if len(parts) != 2:
+                    continue
+                first, second = (_coop_input_key(part.strip(" \t")) for part in parts)
+                # Limit the chord check to distinct digital inputs. The maps
+                # are disjoint by this point.
+                if not first or not second or first == second:
+                    continue
+                if any("/+" in key or "/-" in key for key in (first, second)):
+                    continue
+                if first in pad2:
+                    first, second = second, first
+                if first in pad1 and second in pad2:
+                    raise ProfileError(
+                        f"Co-op shortcut chord overlap: {first} ({pad1[first]}) "
+                        f"and {second} ({pad2[second]}) complete "
+                        f"Hotkeys/{shortcut} in the {source}"
                     )
             break  # An explicit blank also shadows the lower hotkey layer.
 
@@ -600,7 +618,7 @@ def _check_coop_bindings(controls, layers, *, hotkey_layers):
             raise ProfileError(
                 f"Co-op bindings require a supported direct input on {section}"
             )
-    _check_coop_shortcuts(pads["pad1"] | pads["pad2"], hotkey_layers)
+    _check_coop_shortcuts(pads["pad1"], pads["pad2"], hotkey_layers)
 
 
 def _add_pause_alternative(data):

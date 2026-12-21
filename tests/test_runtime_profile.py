@@ -1953,3 +1953,157 @@ def test_coop_keeps_save_chords_and_ignores_unlisted_or_unsupported_shortcuts(
     config = load(destination / "PCSX2/inis/PCSX2.ini")
     assert config["Hotkeys"]["SaveStateToSlot"] == "Keyboard/Shift & Keyboard/F1"
     assert config["Pad2"]["Cross"] == "Keyboard/F1"
+
+
+def test_coop_cli_rejects_joint_sdl_reset_before_writing(
+    source, tmp_path, monkeypatch, capsys
+):
+    ini = source / "inis/PCSX2.ini"
+    chord = "SDL-001/LeftShoulder\t& SDL-00/LeftShoulder"
+    ini.write_text(
+        ini.read_text()
+        .replace("[Hotkeys]\n", f"[Hotkeys]\nResetVM = {chord}\n")
+        .replace("Cross = Keyboard/K\n", "L1 = Keyboard/K\nL1 = SDL-0/LeftShoulder\n")
+        + "[Pad2]\nType = DualShock2\nL1 = Keyboard/J\nL1 = SDL-1/LeftShoulder\n"
+    )
+    before = snapshot(source)
+    destination = tmp_path / "absent" / "private"
+    args = [
+        "runtime.profile",
+        str(source),
+        str(destination),
+        "--selected-serial",
+        _REVISION["selected_serial"],
+        "--selected-crc",
+        _REVISION["selected_crc"],
+    ]
+    monkeypatch.setattr(sys, "argv", args + ["--check-coop-bindings"])
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2
+    assert capsys.readouterr().err.strip() == (
+        "Profile not prepared: Co-op shortcut chord overlap: "
+        "SDL-0/LeftShoulder (pad1/l1) and SDL-1/LeftShoulder (pad2/l1) "
+        "complete Hotkeys/ResetVM in the main INI"
+    )
+    assert not destination.parent.exists()
+
+    monkeypatch.setattr(sys, "argv", args)
+    main()
+    manifest = json.loads(capsys.readouterr().out)
+    assert manifest == prepare_profile(source, destination, **_REVISION)
+    output = (destination / "PCSX2/inis/PCSX2.ini").read_text()
+    assert f"ResetVM = {chord}\n" in output
+    for key, number in (("K", 0), ("J", 1)):
+        assert f"L1 = Keyboard/{key}\nL1 = SDL-{number}/LeftShoulder\n" in output
+    assert snapshot(source) == before
+
+
+@pytest.mark.parametrize(
+    ("owns_hotkeys", "main_chord", "game_chord", "named_chord", "expected_layer"),
+    [
+        (False, True, None, False, "main INI"),
+        (False, False, "Keyboard/F3 & Keyboard/K", False, "selected-game INI"),
+        (False, True, "", True, None),
+        (False, True, "Keyboard/F3 & Keyboard/J", False, None),
+        (False, False, None, True, None),
+        (True, True, "Keyboard/F3 & Keyboard/K", False, None),
+        (True, False, None, True, "named input profile"),
+    ],
+)
+def test_coop_joint_shortcuts_follow_effective_layers(
+    source, tmp_path, owns_hotkeys, main_chord, game_chord, named_chord, expected_layer
+):
+    shortcut = "SaveStateToSlot" if owns_hotkeys else "LoadStateFromSlot1"
+    main_ini = source / "inis/PCSX2.ini"
+    main_ini.write_text(
+        main_ini.read_text().replace(
+            "[Hotkeys]\n",
+            "[Hotkeys]\n"
+            + (f"{shortcut} = Keyboard/K&Keyboard/F3\n" if main_chord else ""),
+        )
+    )
+    select_input_profile(source, "SyntheticName", "SCUS-97472_C19A374E.ini")
+    if game_chord is not None:
+        game = source / "gamesettings/SCUS-97472_C19A374E.ini"
+        with game.open("a") as stream:
+            stream.write(f"[Hotkeys]\n{shortcut} = {game_chord}\n")
+    named = source / "inputprofiles/SyntheticName.ini"
+    named.parent.mkdir()
+    named.write_text(
+        f"[Pad]\nUseProfileHotkeyBindings = {'true' if owns_hotkeys else 'false'}\n"
+        "[Pad1]\nCross = Keyboard/K\n"
+        "[Pad2]\nType = DualShock2\nCross = Keyboard/F3\nCross = SDL-1/FaceSouth\n"
+        f"[Hotkeys]\n{shortcut} = Keyboard/Z\n"
+        + (f"{shortcut} = Keyboard/K & SDL-01/FaceSouth\n" if named_chord else "")
+    )
+    destination = tmp_path / "absent" / "private"
+    before = snapshot(source)
+    default = prepare_profile(source, destination, dry_run=True, **_REVISION)
+    if expected_layer:
+        with pytest.raises(ProfileError, match="Co-op shortcut chord overlap") as error:
+            prepare_profile(source, destination, **_COOP_OPTIONS)
+        second = "SDL-1/FaceSouth" if owns_hotkeys else "Keyboard/F3"
+        assert str(error.value) == (
+            f"Co-op shortcut chord overlap: Keyboard/K (pad1/cross) and "
+            f"{second} (pad2/cross) complete Hotkeys/{shortcut} in the "
+            f"{expected_layer}"
+        )
+        assert not destination.parent.exists()
+    else:
+        assert prepare_profile(source, destination, **_COOP_OPTIONS) == default
+        assert prepare_profile(source, destination, **_REVISION) == default
+    assert snapshot(source) == before
+
+
+@pytest.mark.parametrize(
+    ("shortcut", "chord"),
+    [
+        ("SaveStateToSlot", "Keyboard/K & Keyboard/Z"),
+        ("SaveStateToSlot", "Keyboard/K & Keyboard/U"),
+        ("SaveStateToSlot", "Keyboard/K & Keyboard/K"),
+        ("SaveStateToSlot", "SDL-1/FaceSouth & SDL-001/FaceSouth"),
+        ("SaveStateToSlot", "Keyboard/K & Keyboard/J & Keyboard/U"),
+        ("SaveStateToSlot", "Keyboard/K & SDL-1/+RightTrigger"),
+        ("SaveStateToSlot", "SDL-0/-LeftX & SDL-00/+LeftX"),
+        ("SaveStateToSlot", "Keyboard/K & SDL-1/A"),
+        ("SaveStateToSlot", "Keyboard/K & Keyboard/j"),
+        ("NextSaveStateSlot", "Keyboard/K & Keyboard/J"),
+    ],
+)
+def test_coop_joint_shortcut_exclusions_keep_output(source, tmp_path, shortcut, chord):
+    ini = source / "inis/PCSX2.ini"
+    ini.write_text(
+        ini.read_text()
+        .replace("[Hotkeys]\n", f"[Hotkeys]\n{shortcut} = {chord}\n")
+        .replace(
+            "Cross = Keyboard/K\n",
+            "Cross = Keyboard/K\nSquare = Keyboard/U\nLLeft = SDL-0/-LeftX\n",
+        )
+        + "[Pad2]\nType = DualShock2\nCross = Keyboard/J\nCross = SDL-1/FaceSouth\n"
+        "R2 = SDL-1/+RightTrigger\nLRight = SDL-0/+LeftX\n"
+    )
+    destination = tmp_path / "private"
+    default = prepare_profile(source, destination, dry_run=True, **_REVISION)
+    assert prepare_profile(source, destination, **_COOP_OPTIONS) == default
+    assert prepare_profile(source, destination, **_REVISION) == default
+    output_lines = (destination / "PCSX2/inis/PCSX2.ini").read_text().splitlines()
+    assert f"{shortcut} = {chord}" in output_lines
+
+
+@pytest.mark.parametrize(
+    ("chord", "error"),
+    [
+        ("Keyboard/K &\tKeyboard/J", "Malformed selected game setting"),
+        ("Keyboard/K & SDL-1/FaceSouth", "Unsupported selected game binding"),
+    ],
+)
+def test_coop_joint_shortcuts_preserve_selected_game_syntax(
+    source, tmp_path, chord, error
+):
+    game = source / "gamesettings/SCUS-97472_C19A374E.ini"
+    game.write_text(f"[Hotkeys]\nResetVM = {chord}\n")
+    destination = tmp_path / "private"
+    with pytest.raises(ProfileError, match=error):
+        prepare_profile(source, destination, **_COOP_OPTIONS)
+    assert not destination.exists()

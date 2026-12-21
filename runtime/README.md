@@ -168,9 +168,14 @@ a playable layout. The check does not change the generated files or manifest.
 
 The opt-in check also rejects a pad input shared with an effective standalone
 save-state, load-state (including backup and fixed slots), or VM reset
-shortcut. It compares supported input spellings only and reports the
-registered shortcut name and its effective source. Multikey hotkey chords,
-other shortcuts, and unsupported hotkey spellings are outside this check.
+shortcut. For those same shortcuts it also rejects a chord of exactly two
+distinct supported keyboard keys or named SDL buttons, with one input mapped
+to each pad. Mixed keyboard/SDL pairs are checked where the existing INI
+syntax allows them. The diagnostic identifies both pad actions for a chord,
+the registered shortcut, and its effective settings layer.
+Chords sharing only one input or contained on one pad, duplicate members,
+longer chords, axis or trigger chords, other shortcuts, and unsupported
+spellings are outside this additional check.
 
 For hardware-rendering tests without taking over the desktop, use an explicitly
 headless compositor and its own Xwayland display. An Xvfb display alone may not
