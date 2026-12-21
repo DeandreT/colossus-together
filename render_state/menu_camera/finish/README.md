@@ -7,6 +7,15 @@ boundary with no unaccounted-for packets, finish, submission or copy. Pass
 consecutive scheduler frame IDs and fresh authoritative evidence. This entry
 starts after early control/selection work; it neither owns nor changes that work.
 
+The draw callbacks receive the exact `uint32_t base_camera` consumed for this
+frame: `draw_fullscreen(user, frame, base_camera)` and
+`draw_view(user, frame, base_camera, view, out)`. Update the callback definitions
+and rebuild the finish caller and all adapters together. Use the supplied camera
+for the original fullscreen draw or as the split builder's base input.
+Both split views receive that same base; their private cameras and P2 pose are
+separate inputs. Each callback must independently establish ownership and
+lifetime for its use of the base camera. The argument does not confer either.
+
 For split, each actual view must draw and synchronously confirm its own
 finish before the HUD window opens. The real HUD gate checks origin and
 bindings. Even when it vetoes the helper, close a positively finished view

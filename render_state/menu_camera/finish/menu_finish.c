@@ -39,13 +39,13 @@ static int still_current(const MenuFinishCallbacks *calls, const LateHudFrame *f
 }
 
 static int split_views(MenuFinishState *state, const MenuFinishCallbacks *calls,
-                       const LateHudFrame *frame)
+                       const LateHudFrame *frame, uint32_t camera)
 {
     state->busy = PASS_WORK_STARTED;
     uint32_t index;
     for (index = 0; index < 2u; ++index) {
         LateHudView view = {0};
-        if (calls->draw_view(calls->user, frame, index, &view) != 1 ||
+        if (calls->draw_view(calls->user, frame, camera, index, &view) != 1 ||
             view.frame_id != frame->frame_id || view.identity_gen != frame->identity_gen ||
             view.view != index || view.finish_window_open != 0u ||
             !still_current(calls, frame) ||
@@ -89,12 +89,12 @@ static MchBuildMode build_frame(MenuFinishState *state, const MenuFinishCallback
 
     if (action == MCD_RENDER_SPLIT) {
         if (!calls->draw_view || !calls->finish_view || !calls->drain_view ||
-            !calls->hud || !split_views(state, calls, frame)) return MCH_BUILD_UNKNOWN;
+            !calls->hud || !split_views(state, calls, frame, camera)) return MCH_BUILD_UNKNOWN;
     } else {
         if (action != MCD_RENDER_FULLSCREEN_ORIGINAL || !calls->draw_fullscreen)
             return MCH_BUILD_UNKNOWN;
         state->busy = PASS_WORK_STARTED;
-        if (calls->draw_fullscreen(calls->user, frame) != 1) return MCH_BUILD_UNKNOWN;
+        if (calls->draw_fullscreen(calls->user, frame, camera) != 1) return MCH_BUILD_UNKNOWN;
     }
 
     if (!still_current(calls, frame) ||

@@ -22,7 +22,7 @@ enum {
     NONE, MISSING_VIEW, WRONG_VIEW, STALE_VIEW, FAILED_FINISH, NO_FADE, FAILED_OUTER,
     CHANGED_DURING_DRAIN, STALE_LEASE, COPY_UNKNOWN, STALE_CANDIDATE, SUBMIT_UNKNOWN,
     UNKNOWN_ORIGIN, MISSING_BANK, FAILED_DRAIN, LOST_IDENTITY, UNVERIFIED_OWNER,
-    NOT_SUBMITTED
+    NOT_SUBMITTED, CHANGED_DURING_RESTORE
 };
 
 typedef struct {
@@ -40,6 +40,7 @@ typedef struct {
 static Fixture *drawing;
 static uint32_t (*dc)[0x70 / 4];
 static const uint32_t camera = 0x2000;
+static const uint32_t alternate_camera = 0x2400;
 
 static void event(Fixture *f, int code)
 {
@@ -70,8 +71,7 @@ static int current(void *user, LateHudFrame *out)
 static int read_evidence(void *user, uint32_t incoming, McdEvidence *out)
 {
     Fixture *f = user;
-    assert(incoming == camera);
-    f->evidence.attested_camera = incoming;
+    assert(incoming == f->evidence.attested_camera);
     f->evidence.evidence_seq++;
     *out = f->evidence;
     for (unsigned bank = 0; bank < 2; ++bank) {
@@ -97,6 +97,7 @@ static int restore(void *user, uint32_t fenced)
     event(f, RESTORE);
     /* The test supplies a qualified effective-fullscreen restore. */
     f->evidence.shadow_local_dirty = 0;
+    if (f->fault == CHANGED_DURING_RESTORE) ++f->evidence.identity_gen;
     return 0;
 }
 
@@ -135,10 +136,11 @@ static void reg(uint64_t id, uint64_t value)
 static void end(void) { assert(drawing->builder); drawing->builder = 0; }
 static const HudCallbacks hud = {snapshot, get_layer, set_layer, chain, begin, reg, end};
 
-static int draw_view(void *user, const LateHudFrame *frame, uint32_t requested, LateHudView *out)
+static int draw_view(void *user, const LateHudFrame *frame, uint32_t base_camera,
+                     uint32_t requested, LateHudView *out)
 {
     Fixture *f = user;
-    assert(requested <= 1);
+    assert(requested <= 1 && base_camera == f->evidence.attested_camera);
     event(f, requested ? DRAW_1 : DRAW_0);
     if (requested && f->fault == MISSING_VIEW) return 0;
     const uint32_t active = requested && f->fault == WRONG_VIEW ? 0 : requested;
@@ -181,10 +183,11 @@ static int drain_view(void *user, const LateHudView *view)
     return 1;
 }
 
-static int draw_full(void *user, const LateHudFrame *frame)
+static int draw_full(void *user, const LateHudFrame *frame, uint32_t base_camera)
 {
     Fixture *f = user;
     assert(frame->identity_gen == f->evidence.identity_gen && !f->evidence.shadow_local_dirty);
+    assert(base_camera == f->evidence.attested_camera);
     event(f, DRAW_FULL);
     return 1;
 }
@@ -276,7 +279,7 @@ static MenuFinishCallbacks setup(Fixture *f)
     f->evidence = (McdEvidence){
         .identity_gen = 20, .flags = MCD_EV_ALL_KNOWN_FLAGS & ~MCD_EV_FADE_SKIPPED,
         .lifecycle_published = 1, .active_view_outside = 1,
-        .camera_alive = 1, .camera_type = 17, .camera_raw = 0x3000,
+        .attested_camera = camera, .camera_alive = 1, .camera_type = 17, .camera_raw = 0x3000,
         .owner_ptr = 0x5000, .authoritative_camera = camera, .owner_target_group = 77,
         .camera_mode = 2, .initial_main_camera = camera
     };
@@ -455,11 +458,18 @@ static void ordinary(void)
     TRACE(&f, SPLIT_EVENTS, LATE, SUBMIT);
     f.evidence.pause_flags = 1;
     f.verified_bank_mask = 3;
-    assert(run(&f, &calls, 2, 0) == MENU_FINISH_OK);
+    /* The original frame argument carries no camera. Reusing the initial main
+     * (or the previous split's base) would give the wrong fullscreen camera. */
+    f.evidence.attested_camera = f.evidence.authoritative_camera = alternate_camera;
+    f.evidence.frame_id = 2;
+    ++f.evidence.identity_gen;
+    assert(f.evidence.initial_main_camera != alternate_camera);
+    assert(menu_finish_frame(&f.state, 2, alternate_camera, 0, &calls) == MENU_FINISH_OK);
     TRACE(&f, SHADOW_DRAIN, RESTORE, DRAW_FULL, LATE, OUTER, PROOF, COPY, SUBMIT);
     assert(f.words[0xe0 / 4] == 1 && f.submitted.build == MCH_BUILD_FULLSCREEN);
     f.evidence.pause_flags = 0;
-    ++f.evidence.identity_gen; /* Same addresses, independently witnessed replacement. */
+    f.evidence.attested_camera = f.evidence.authoritative_camera = camera;
+    ++f.evidence.identity_gen;
     assert(run(&f, &calls, 3, 0) == MENU_FINISH_OK);
     TRACE(&f, SPLIT_EVENTS, LATE, PROOF, COPY, SUBMIT);
     assert(run(&f, &calls, 4, 1) == MENU_FINISH_OK);
@@ -487,6 +497,21 @@ static void restoration(void)
     assert(run(&f, &calls, 1, 0) == MENU_FINISH_BUILD_FAILED);
     TRACE(&f, SHADOW_DRAIN);
     expect_next_held(&f, &calls);
+
+    calls = setup(&f);
+    f.evidence.pause_flags = f.evidence.shadow_local_dirty = 1;
+    f.verified_bank_mask = 3;
+    f.fault = CHANGED_DURING_RESTORE;
+    assert(run(&f, &calls, 1, 0) == MENU_FINISH_BUILD_FAILED);
+    TRACE(&f, SHADOW_DRAIN, RESTORE);
+    assert(f.evidence.evidence_seq == 3);
+    expect_next_held(&f, &calls);
+
+    calls = setup(&f);
+    f.evidence.pause_flags = 1;
+    f.verified_bank_mask = 3;
+    f.evidence.authoritative_camera = alternate_camera;
+    assert(run(&f, &calls, 1, 0) == MENU_FINISH_BUILD_FAILED && f.used == 0);
 }
 
 static void missing_bank_proof_after_restore(void)

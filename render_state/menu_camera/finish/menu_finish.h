@@ -27,6 +27,11 @@ typedef struct {
      * entry on that result. Later reads still require 1. */
     int (*current)(void *user, LateHudFrame *out);
 
+    /* Both draw callbacks must use base_camera, the exact incoming camera
+     * consumed for this frame, and independently establish ownership and
+     * lifetime for its use. For draw_view it is the split builder's base input,
+     * never a replacement for either private view camera or P2 pose. */
+
     /* A successful draw_view returns the actual current view bindings with a
      * closed finish window. finish_view must check those bindings against
      * the active view before issuing anything. Return 1 only after exactly
@@ -36,10 +41,11 @@ typedef struct {
      * live bindings before any work, close the window and confirm the drain.
      * Refuse without touching an unverified or changed owner. Keep the
      * verified evidence stable throughout each call. */
-    int (*draw_view)(void *user, const LateHudFrame *, uint32_t view, LateHudView *out);
+    int (*draw_view)(void *user, const LateHudFrame *, uint32_t base_camera,
+                     uint32_t view, LateHudView *out);
     int (*finish_view)(void *user, const LateHudView *);
     int (*drain_view)(void *user, const LateHudView *);
-    int (*draw_fullscreen)(void *user, const LateHudFrame *);
+    int (*draw_fullscreen)(void *user, const LateHudFrame *, uint32_t base_camera);
 
     /* Confirm the ordinary late slot and its valid packets/context. For
      * SKIPPED, independently confirm fade-only packets that can finish
