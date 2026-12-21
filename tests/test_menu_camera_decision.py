@@ -18,6 +18,7 @@ HUD_EXTRA_RESTORE = SOURCE / "late_hud" / "hud_extra_restore.c"
 HUD_CT32 = SOURCE / "late_hud" / "hud_ct32.c"
 HUD_TARGET_GROUP = SOURCE / "late_hud" / "hud_target_group.c"
 SPLIT_SETUP = SOURCE / "finish" / "split_setup_packet.c"
+SPLIT_COLOR = SOURCE / "finish" / "split_color.c"
 SPLIT_SETUP_TEST = SPLIT_SETUP.with_name("test_split_setup_packet.c")
 SPLIT_BANK = SOURCE / "finish" / "menu_split_bank.c"
 BANK_SOURCES = (SOURCE.parent / "bank.c", SPLIT_BANK)
@@ -76,6 +77,8 @@ def run_menu_camera_host(tmp_path, sanitize, sources):
             HUD_EXTRA_RESTORE,
             HUD_CT32,
             HUD_TARGET_GROUP,
+            SPLIT_SETUP,
+            SPLIT_COLOR,
         )
         if FINISH_TEST in sources
         else ()
@@ -188,6 +191,7 @@ def test_menu_camera_freestanding_ee(tmp_path):
     objects.insert(5, hud_restore)
     objects.insert(6, compile_ee_object(compiler, HUD_CT32, tmp_path))
     objects.insert(7, compile_ee_object(compiler, HUD_TARGET_GROUP, tmp_path))
+    objects.insert(8, compile_ee_object(compiler, SPLIT_COLOR, tmp_path))
     bank_objects = {source: compile_ee_object(compiler, source, tmp_path) for source in BANK_SOURCES}
     combined = tmp_path / "menu_camera_finish.o"
     linker = subprocess.check_output([compiler, "-print-prog-name=ld"], text=True).strip()

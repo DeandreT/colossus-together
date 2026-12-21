@@ -1220,6 +1220,7 @@ static void oracle_cases(void)
 #include "test_staged_intervals.inc"
 #include "test_hud_packet.inc"
 #include "test_hud_accuracy.inc"
+#include "test_split_color.inc"
 
 int main(int argc, char **argv)
 {
@@ -1252,6 +1253,7 @@ int main(int argc, char **argv)
         mst_test_cases();
         hud_packet_cases();
         hud_accuracy_cases();
+        split_color_cases();
         ordinary();
         restoration();
         missing_bank_proof_after_restore();
@@ -1280,6 +1282,7 @@ int main(int argc, char **argv)
     (void)mst_test_cases;
     (void)hud_packet_cases;
     (void)hud_accuracy_cases;
+    (void)split_color_cases;
     (void)ordinary;
     (void)restoration;
     (void)missing_bank_proof_after_restore;

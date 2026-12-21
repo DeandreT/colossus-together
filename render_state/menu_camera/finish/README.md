@@ -91,6 +91,30 @@ a skipped scene that may have accrued UI packets. Abandon a missed slot
 explicitly; without completion or abandonment the caller stays reserved.
 Stale, duplicate and out-of-order calls cannot issue work or advance it.
 
+### Optional direct split color association
+
+For a checked active split that draws directly to two LOCAL 512×224 CT32
+halves at pitch 512, start with a fresh zeroed `SplitColorPass` and a
+separate provisional `CopySurface`. Keep the last acknowledged surface
+separate through its copy. An initial `NOT_READY` allows the existing
+same-pass retry with the records untouched.
+
+In each draw, use `split_color_check_scene` with independently verified
+live bindings and the exact setup packet before issuing those bytes and
+the scene. At the verified drain, use `split_color_take_hud` with the
+view's checked attempt and current target and restore evidence. A
+positive HUD group must use its scene's color page; a proven no-stream
+skip needs no HUD target proof. Withhold both groups on refusal and
+propagate the failure without retry or fallback.
+
+Before reservation, use `split_color_freeze` to match the independently
+verified final surface to the exact submission candidate and copy it by
+value. Retain it only after exact acknowledgment. For the next copy,
+use that retained surface with the issued lease, a checked destination
+and display window, and independent completion and source rights through
+the last read. This association adds no submission path, grants no
+rights, and does not cover other split paths or optional effects.
+
 ### Full fade before UI
 
 An affirmative skip takes no camera and does not restore the ordinary
