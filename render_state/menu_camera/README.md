@@ -40,6 +40,14 @@ and again after restoring. The component has no runtime wiring.
   The caller must still establish binding, packet/context identity, ownership,
   exclusion, targets, and synchronization. A numeric match attests none of
   those and does not authorize drawing.
+- In a qualified dirty fullscreen restore, `mcd_rebuild_fullscreen_geometry`
+  can compute numeric replacements from the exact post-drain read and
+  independently complete bank expectations. Mark a bank complete only when
+  its metadata and both target-word pairs are known, including valid zeros.
+  The helper preserves each context's SCISSOR bits outside the four fields.
+  Its output has no observations or confirmations. Apply it only with the
+  actual completion, lifetime, coverage and exclusive destination guarantees
+  intact; then read back both banks afresh for the fullscreen verifier.
 - Use the action from a successful `mcd_consume_render` as permission to draw.
   The fullscreen fallback from `mcd_query_effective_mode` is not permission to
   draw. Use the effective mode for presentation, HUDs, and effects of the

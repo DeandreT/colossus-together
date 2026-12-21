@@ -3,7 +3,10 @@
 
 #include "menu_camera_decision.h"
 
-enum { MCD_SHADOW_BANKS = 2, MCD_SHADOW_CONTEXTS = 2 };
+enum {
+    MCD_SHADOW_BANKS = 2, MCD_SHADOW_CONTEXTS = 2,
+    MCD_SHADOW_ALL_BANKS_MASK = (1u << MCD_SHADOW_BANKS) - 1u
+};
 
 /* Logical labels established by the reader, not native GS register numbers. */
 typedef enum {
@@ -52,6 +55,41 @@ typedef struct {
 typedef struct {
     McdShadowBankExpectation bank[MCD_SHADOW_BANKS];
 } McdShadowExpectation;
+
+typedef struct {
+    McdShadowTargets targets;
+    uint64_t xyoffset, scissor;
+} McdShadowContextValues;
+
+typedef struct {
+    uint32_t fbp, zbp, width, height;
+    McdShadowContextValues context[MCD_SHADOW_CONTEXTS];
+} McdShadowBankValues;
+
+typedef struct {
+    McdShadowBankValues bank[MCD_SHADOW_BANKS];
+} McdShadowRebuild;
+
+/*
+ * Compute numeric replacements only, in the given bank/context order, for
+ * the current dirty post-drain evidence in a qualified fullscreen restore.
+ * Each bit in expected_bank_mask attests that bank's independently supplied
+ * metadata and both complete target-word pairs; zero is a valid target word.
+ * All inputs and output must be initialized as applicable and non-overlapping.
+ * Returns 1 with a complete rebuild or 0 leaving out untouched.
+ *
+ * The caller establishes the restore slot, exact prior completion, current
+ * bindings and lifetimes, coherent observations, targets, complete coverage
+ * and exclusive destinations through application. This is not permission to
+ * write or readback evidence. Apply only to the validated bindings, then
+ * acquire fresh observations for mcd_confirm_fullscreen_geometry.
+ */
+int mcd_rebuild_fullscreen_geometry(
+    const McdEvidence *post_drain,
+    const McdShadowExpectation *expected,
+    uint32_t expected_bank_mask,
+    const McdShadowRead *observed,
+    McdShadowRebuild *out);
 
 /*
  * Optional read_evidence helper for the full-origin viewport profile. Inputs
