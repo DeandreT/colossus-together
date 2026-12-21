@@ -2169,6 +2169,113 @@ def test_coop_pads_rejects_shared_controls_before_writing(
     assert snapshot(source) == before
 
 
+def assert_same_pad_modifier_verdict(source, tmp_path, error):
+    before = snapshot(source)
+    destination = tmp_path / "absent" / "private"
+    expected = prepare_profile(source, destination, dry_run=True, **_REVISION)
+    if error:
+        with pytest.raises(ProfileError, match=error):
+            prepare_profile(source, destination, **_PAD_OPTIONS)
+        assert not destination.parent.exists()
+        assert snapshot(source) == before
+    else:
+        assert prepare_profile(source, destination, **_PAD_OPTIONS) == expected
+
+    assert prepare_profile(source, destination, **_REVISION) == expected
+    output = snapshot(destination)
+    for options in (_COOP_OPTIONS, _STICK_OPTIONS):
+        assert prepare_profile(source, destination, **options) == expected
+        assert snapshot(destination) == output
+    assert snapshot(source) == before
+
+
+@pytest.mark.parametrize(
+    ("settings", "error"),
+    [
+        (
+            "[Pad1]\nPressure = Keyboard/1\nPressureModifier = 0.50\n",
+            r"Co-op pad overlap: Keyboard/1 .*pad1/r1.*pad1/pressure",
+        ),
+        (
+            "[Pad2]\nAnalog = Keyboard/Tab\nAnalog = Keyboard/F11\n",
+            r"Co-op pad overlap: Keyboard/F11 .*pad2/r3.*pad2/analog",
+        ),
+        (
+            "[Pad1]\nLLeft = SDL-03/-LeftX\nAnalog = SDL-3/-LeftX\n",
+            r"Co-op pad overlap: SDL-3/-LeftX .*pad1/lleft.*pad1/analog",
+        ),
+        (
+            "[Pad1]\nLLeft = SDL-03/-LeftX\nPressure = SDL-3/+LeftX\n"
+            "PressureScale = 0\nPressureModifier = 0.50\n",
+            r"Co-op pad overlap: SDL-3/-LeftX .*pad1/lleft.*SDL-3/\+LeftX .*pad1/pressure",
+        ),
+        ("[Pad1]\nLLeft = SDL-03/-LeftX\nAnalog = SDL-3/+LeftX\n", None),
+        ("[Pad1]\nPressure = Keyboard/1\n", None),
+        ("[Pad1]\nPressure = Keyboard/1\nPressureModifier = 1.0\n", None),
+        (
+            "[Pad1]\nLLeft = SDL-03/-LeftX\nLRight = SDL-3/+LeftX\nLRight = Keyboard/D\n",
+            None,
+        ),
+        (
+            "[Pad1]\nCross = Keyboard/Q\nCross = SDL-0/FaceSouth\n"
+            "Analog = SDL-0/FaceSouth\n[InputSources]\nSDL = false\n",
+            None,
+        ),
+    ],
+)
+def test_coop_pads_same_pad_modifier_routes(
+    source, tmp_path, keyboard_pads, settings, error
+):
+    (source / "gamesettings/SCUS-97472_C19A374E.ini").write_text(settings)
+    assert_same_pad_modifier_verdict(source, tmp_path, error)
+
+
+@pytest.mark.parametrize(
+    ("game_settings", "named_settings", "error"),
+    [
+        (
+            "AnalogScale = 0\n",
+            "Analog = Keyboard/F11\n",
+            r"Co-op pad overlap: Keyboard/F11 .*pad2/r3.*pad2/analog",
+        ),
+        ("AnalogScale = 1\n", "Analog = Keyboard/F11\nAnalogScale = 0\n", None),
+        ("Analog = Keyboard/F11\n", "Analog =\n", None),
+        (
+            "PressureModifier = 0.500\nPressureScale = 1\n",
+            "Pressure = Keyboard/Tab\nPressure = Keyboard/F9\n"
+            "PressureModifier = 1\nPressureScale = 0\n",
+            r"Co-op pad overlap: Keyboard/F9 .*pad2/r1.*pad2/pressure",
+        ),
+        (
+            "PressureModifier = 1\n",
+            "Pressure = Keyboard/F9\nPressureModifier = 0.50\n",
+            None,
+        ),
+    ],
+)
+def test_coop_pads_same_pad_modifiers_use_effective_named_map(
+    source, tmp_path, keyboard_pads, game_settings, named_settings, error
+):
+    (source / "gamesettings/SCUS-97472_C19A374E.ini").write_text(
+        "[EmuCore]\nInputProfileName = Full\n[Pad2]\n" + game_settings
+    )
+    profile = source / "inputprofiles/Full.ini"
+    profile.parent.mkdir()
+    profile.write_text(keyboard_pads + named_settings)
+    assert_same_pad_modifier_verdict(source, tmp_path, error)
+
+
+def test_coop_pads_blank_game_modifier_shadows_main(source, tmp_path, keyboard_pads):
+    ini = source / "inis/PCSX2.ini"
+    ini.write_text(
+        ini.read_text().replace(
+            "[Pad1]\n", "[Pad1]\nPressure = Keyboard/1\nPressureModifier = 0.50\n"
+        )
+    )
+    (source / "gamesettings/SCUS-97472_C19A374E.ini").write_text("[Pad1]\nPressure =\n")
+    assert_same_pad_modifier_verdict(source, tmp_path, None)
+
+
 def test_coop_pads_named_map_and_layered_sdl(source, tmp_path, keyboard_pads):
     profile = source / "inputprofiles/Full.ini"
     profile.parent.mkdir()

@@ -618,7 +618,7 @@ def _check_coop_shortcuts(pad1, pad2, hotkey_layers):
             break  # An explicit blank also shadows the lower hotkey layer.
 
 
-def _check_coop_actions(actions, *, full_pads):
+def _check_coop_actions(actions, *, full_pads, half_pressure_pads):
     required = tuple(_COOP_STICK_OPPOSITES)
     label = "sticks"
     if full_pads:
@@ -642,11 +642,17 @@ def _check_coop_actions(actions, *, full_pads):
             if direction not in required:
                 continue
             for other_pad, action, other_key in routes:
-                # Preserve the stick check against other-pad modifiers too.
-                if action not in required and (
-                    pad == other_pad or direction not in _COOP_STICK_OPPOSITES
-                ):
-                    continue
+                if action not in required:
+                    if pad == other_pad:
+                        # Analog only toggles on its active sign. Half-Pressure
+                        # can rescale on a zero event from either sign.
+                        if not full_pads or not (
+                            (action == "analog" and key == other_key)
+                            or (action == "pressure" and pad in half_pressure_pads)
+                        ):
+                            continue
+                    elif direction not in _COOP_STICK_OPPOSITES:
+                        continue
                 if pad == other_pad:
                     if direction == action:
                         continue
@@ -669,6 +675,7 @@ def _check_coop_bindings(
     actions = {}
     cancellations = {}
     pads_with_actions = set()
+    half_pressure_pads = set()
     sdl_enabled = None
     for section, default in (("pad1", "DualShock2"), ("pad2", "None")):
         pad_type = _coop_setting(layers, section, "type", default)
@@ -688,6 +695,8 @@ def _check_coop_bindings(
             layers, section, "pressuremodifier", "1", rf"{_COOP_ONE}|{_COOP_HALF}"
         )
         can_rescale_pressure = re.fullmatch(_COOP_HALF, pressure_modifier) is not None
+        if check_pads and can_rescale_pressure:
+            half_pressure_pads.add(section)
 
         inputs = {}
         cancellations[section] = {}
@@ -790,7 +799,9 @@ def _check_coop_bindings(
             )
     _check_coop_shortcuts(pads["pad1"], pads["pad2"], hotkey_layers)
     if check_sticks:
-        _check_coop_actions(actions, full_pads=check_pads)
+        _check_coop_actions(
+            actions, full_pads=check_pads, half_pressure_pads=half_pressure_pads
+        )
 
 
 def _set_main_pause(config, alternatives):
