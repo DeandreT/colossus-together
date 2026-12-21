@@ -119,6 +119,15 @@ rewrites paths; it never refreshes an existing modified profile over its saves.
 It skips `inis/secrets.ini` (ASCII case-insensitive) and refuses direct source
 references to that basename before reading it. Other extra INIs still follow
 the normal copy rules.
+
+For this project's supported revision, select
+`--selected-serial SCUS-97472 --selected-crc C19A374E`. With both flags the
+helper uses `SCUS-97472_C19A374E.ini` if present, otherwise `C19A374E.ini`,
+and copies only that game's settings and referenced controller profile.
+If neither exists, it checks the main settings for the selected target.
+The manifest records the pair. `--selected-serial` alone is a multi-revision
+copy and does not validate a specific target CRC.
+
 For PCSX2 v2.8.2, it reserves standalone `Keyboard/Pause` for `TogglePause`
 for matching selected game configurations, or for the main INI if none applies.
 An enabled named profile owns the hotkey map; otherwise game bindings take

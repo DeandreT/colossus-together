@@ -3,11 +3,12 @@
 import configparser
 import hashlib
 import json
+import sys
 from pathlib import Path
 
 import pytest
 
-from runtime.profile import ProfileError, prepare_profile
+from runtime.profile import ProfileError, main, prepare_profile
 
 
 @pytest.fixture
@@ -949,4 +950,242 @@ def test_direct_account_ini_reference_is_never_opened(
         prepare_profile(
             source, destination, selected_serial="TEST-00001", dry_run=dry_run
         )
+    assert not destination.exists()
+
+
+_REVISION = {"selected_serial": "SCUS-97472", "selected_crc": "C19A374E"}
+
+
+@pytest.mark.parametrize("copy_shared", [True, False])
+def test_explicit_revision_copies_legacy_game_and_named_profile(
+    source, tmp_path, copy_shared
+):
+    game = source / "gamesettings/C19A374E.ini"
+    select_input_profile(source, "Legacy Pads", game.name)
+    profiles = source / "inputprofiles"
+    profiles.mkdir()
+    named = profiles / "Legacy Pads.ini"
+    named.write_bytes(
+        b"[Pad]\nUseProfileHotkeyBindings = true\n[Hotkeys]\nTogglePause = Keyboard/F6\n"
+        b"[Pad2]\nType = DualShock2\nCross = Keyboard/L\n"
+    )
+    before = snapshot(source)
+    serial_only = prepare_profile(
+        source,
+        tmp_path / "serial-only",
+        selected_serial="SCUS-97472",
+        copy_source_settings=copy_shared,
+    )
+    for path in (game, named):
+        assert str(path) not in serial_only["sources"]
+    assert "selected_serial" not in serial_only and "selected_crc" not in serial_only
+
+    destination = tmp_path / "private"
+    options = _REVISION | {
+        "selected_crc": "c19a374e",
+        "copy_source_settings": copy_shared,
+    }
+    preview = prepare_profile(source, destination, dry_run=True, **options)
+    assert not destination.exists()
+    actual = prepare_profile(source, destination, **options)
+    assert actual == preview
+    assert {key: actual[key] for key in _REVISION} == _REVISION
+    for path in (game, named):
+        raw = before[str(path.relative_to(source))]
+        assert actual["sources"][str(path)] == hashlib.sha256(raw).hexdigest()
+    for path, digest in actual["files"].items():
+        assert hashlib.sha256((destination / path).read_bytes()).hexdigest() == digest
+    assert actual == prepare_profile(
+        source, destination, **_REVISION, copy_source_settings=copy_shared
+    )
+    assert json.loads((destination / "profile-manifest.json").read_text()) == actual
+    private = destination / "PCSX2"
+    assert (
+        load(private / "gamesettings" / game.name)["emucore"]["inputprofilename"]
+        == "Legacy Pads"
+    )
+    assert not (private / "gamesettings/SCUS-97472_C19A374E.ini").exists()
+    named_copy = private / "inputprofiles" / named.name
+    assert pause_bindings(named_copy.read_bytes()) == ["Keyboard/F6", "Keyboard/Pause"]
+    assert b"[Pad2]\nType = DualShock2\nCross = Keyboard/L\n" in named_copy.read_bytes()
+    assert load(private / "inis/PCSX2.ini")["UI"]["SettingsVersion"] == "1"
+    assert snapshot(source) == before
+
+    edited = named_copy.read_bytes() + b"; private edit\n"
+    named_copy.write_bytes(edited)
+    with pytest.raises(ProfileError, match="Private files changed"):
+        prepare_profile(source, destination, **options)
+    assert named_copy.read_bytes() == edited
+
+
+def test_other_revision_cannot_hide_target_base_pause_conflict(source, tmp_path):
+    ini = source / "inis/PCSX2.ini"
+    ini.write_text(
+        ini.read_text().replace("[Hotkeys]\n", "[Hotkeys]\nMute = Keyboard/Pause\n")
+    )
+    other = source / "gamesettings/SCUS-97472_DEADBEEF.ini"
+    other.write_text("[Hotkeys]\nMute = Keyboard/F10\n")
+    serial_only = tmp_path / "serial-only"
+    prepare_profile(source, serial_only, selected_serial="SCUS-97472")
+    base = load(serial_only / "PCSX2/inis/PCSX2.ini")
+    assert base["Hotkeys"]["TogglePause"] == base["Hotkeys"]["Mute"] == "Keyboard/Pause"
+    assert not (serial_only / "PCSX2/gamesettings/SCUS-97472_C19A374E.ini").exists()
+    assert not (serial_only / "PCSX2/gamesettings/C19A374E.ini").exists()
+
+    destination = tmp_path / "private"
+    with pytest.raises(ProfileError, match="hotkeys/mute.*base settings"):
+        prepare_profile(source, destination, **_REVISION)
+    assert not destination.exists()
+
+
+def test_explicit_revision_reads_only_canonical_game_and_its_profile(
+    source, tmp_path, monkeypatch
+):
+    profiles = source / "inputprofiles"
+    profiles.mkdir()
+    canonical = "SCUS-97472_C19A374E.ini"
+    select_input_profile(source, "Exact Pads", canonical)
+    (profiles / "Exact Pads.ini").write_text(
+        "[Pad2]\nType = DualShock2\nCross = Keyboard/O\n"
+    )
+    excluded = set()
+    for game, name in (
+        ("C19A374E.ini", "Legacy Pads"),
+        ("SCUS-97472_DEADBEEF.ini", "Other Pads"),
+    ):
+        select_input_profile(source, name, game)
+        path = profiles / f"{name}.ini"
+        path.write_bytes(b"synthetic marker, not INI data\n")
+        excluded.update((path, source / "gamesettings" / game))
+    original_open = Path.open
+
+    def forbid_unselected_open(path, *args, **kwargs):
+        assert path not in excluded
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", forbid_unselected_open)
+    destination = tmp_path / "private"
+    manifest = prepare_profile(source, destination, **_REVISION)
+    private = destination / "PCSX2"
+    assert [path.name for path in (private / "gamesettings").iterdir()] == [canonical]
+    assert [path.name for path in (private / "inputprofiles").iterdir()] == [
+        "Exact Pads.ini"
+    ]
+    assert manifest["sources"].keys().isdisjoint(map(str, excluded))
+
+
+@pytest.mark.parametrize(
+    ("kind", "error", "message"),
+    [
+        ("invalid", ProfileError, "Invalid source INI"),
+        ("directory", ProfileError, "Missing or unapproved source file"),
+        ("dangling", ProfileError, "Symlink"),
+        ("unreadable", PermissionError, "synthetic unreadable"),
+    ],
+)
+def test_bad_canonical_entry_is_not_healed_by_valid_legacy(
+    source, tmp_path, monkeypatch, kind, error, message
+):
+    canonical = source / "gamesettings/SCUS-97472_C19A374E.ini"
+    legacy = source / "gamesettings/C19A374E.ini"
+    legacy.write_text("[Pad2]\nType = DualShock2\nCross = Keyboard/L\n")
+    if kind == "directory":
+        canonical.mkdir()
+    elif kind == "dangling":
+        canonical.symlink_to(tmp_path / "missing")
+    else:
+        canonical.write_bytes(b"synthetic marker, not INI data\n")
+    original_open = Path.open
+
+    def check_open(path, *args, **kwargs):
+        assert path != legacy
+        if kind == "unreadable" and path == canonical:
+            raise PermissionError("synthetic unreadable")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", check_open)
+    destination = tmp_path / "private"
+    with pytest.raises(error, match=message):
+        prepare_profile(source, destination, **_REVISION)
+    assert not destination.exists()
+
+
+def test_explicit_revision_checks_pause_conflict_in_legacy_game(source, tmp_path):
+    (source / "gamesettings/C19A374E.ini").write_text(
+        "[Hotkeys]\nMute = Keyboard/Pause\n"
+    )
+    destination = tmp_path / "private"
+    with pytest.raises(ProfileError, match=r"hotkeys/mute.*C19A374E\.ini"):
+        prepare_profile(source, destination, **_REVISION)
+    assert not destination.exists()
+
+
+def test_missing_exact_and_legacy_records_target_even_for_identical_output(
+    source, tmp_path
+):
+    # A different target would generate the same settings bytes.
+    (source / "gamesettings").rmdir()
+    destination = tmp_path / "private"
+    result = prepare_profile(source, destination, **_REVISION)
+    assert {key: result[key] for key in _REVISION} == _REVISION
+    assert result == prepare_profile(source, destination, **_REVISION)
+    for options in (
+        _REVISION | {"selected_crc": "DEADBEEF"},
+        {"selected_serial": "SCUS-97472"},
+    ):
+        with pytest.raises(ProfileError, match="Existing profile differs"):
+            prepare_profile(source, destination, **options)
+
+
+@pytest.mark.parametrize(
+    "crc",
+    [
+        "",
+        "00000000",
+        "0000001",
+        "100000001",
+        "C19A374G",
+        "C19A374E\n",
+        "Ｃ19A374E",
+        1,
+        b"C19A374E",
+    ],
+)
+def test_invalid_selected_crc_is_rejected_before_touching_destination(
+    source, tmp_path, crc
+):
+    destination = tmp_path / "private"
+    with pytest.raises(ProfileError, match="Invalid selected game CRC"):
+        prepare_profile(source, destination, **(_REVISION | {"selected_crc": crc}))
+    assert not destination.exists()
+
+
+def test_selected_crc_requires_serial(source, tmp_path):
+    with pytest.raises(ProfileError, match="selected_crc requires selected_serial"):
+        prepare_profile(source, tmp_path / "private", selected_crc="C19A374E")
+
+
+def test_revision_cli_accepts_pair_and_rejects_crc_alone(
+    source, tmp_path, monkeypatch, capsys
+):
+    destination = tmp_path / "private"
+    args = [
+        "runtime.profile",
+        str(source),
+        str(destination),
+        "--selected-crc",
+        "c19a374e",
+    ]
+    monkeypatch.setattr(
+        sys, "argv", args + ["--selected-serial", "SCUS-97472", "--dry-run"]
+    )
+    main()
+    manifest = json.loads(capsys.readouterr().out)
+    assert {key: manifest[key] for key in _REVISION} == _REVISION
+    assert not destination.exists()
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2
+    assert "selected_crc requires selected_serial" in capsys.readouterr().err
     assert not destination.exists()

@@ -11,8 +11,9 @@ Sources must be stable while preparing. Symlinks are rejected, including parent
 components. Configured source folders outside source_root need explicit
 ``allowed_source_dirs`` approval; approval permits reads, never source writes.
 Only a selected serial's game settings and their named controller profiles are
-copied, even when copying shared settings is disabled. The private pause key is
-added to the effective hotkey map without replacing its other alternatives.
+copied, even when copying shared settings is disabled. Select a CRC as well to
+prepare one exact revision, with the PCSX2 CRC-only filename as fallback. The
+private pause key is added to the effective map without replacing alternatives.
 Shared and game source INIs still reject repeated keys; inline SDL support is
 limited to single standard Pad1/Pad2 bindings.
 This is a profile preparer, not a mod installer or launcher.
@@ -378,6 +379,32 @@ def _add_pause_alternative(data):
     return bom + b"".join(lines)
 
 
+def _selected_game_files(game_dir, serial, crc):
+    """Yield source paths and whether they are active game layers."""
+    if crc is not None:
+        for name in (f"{serial}_{crc}.ini", f"{crc}.ini"):
+            entry = game_dir / name
+            try:
+                entry.lstat()
+            except FileNotFoundError:
+                continue
+            # Even a dangling symlink counts as present. The source reader
+            # will reject it rather than mistaking it for an absent entry.
+            yield entry, True
+            break
+    elif game_dir.exists():
+        pattern = re.compile(re.escape(serial) + r"(?:_([0-9A-Fa-f]{8}))?\.ini")
+        for entry in sorted(game_dir.iterdir()):
+            match = pattern.fullmatch(entry.name)
+            if match:
+                suffix = match[1]
+                # PCSX2's Linux serial-and-CRC lookup uses nonzero uppercase CRCs.
+                yield (
+                    entry,
+                    bool(suffix and suffix == suffix.upper() and int(suffix, 16)),
+                )
+
+
 def prepare_profile(
     source_root,
     destination_parent,
@@ -386,6 +413,7 @@ def prepare_profile(
     copy_source_settings=True,
     *,
     selected_serial=None,
+    selected_crc=None,
     allowed_source_dirs=(),
     dry_run=False,
 ):
@@ -394,16 +422,30 @@ def prepare_profile(
     ``source_root`` is the directory containing ``inis/PCSX2.ini`` (not its
     parent). ``allowed_source_dirs`` explicitly authorizes additional local
     source directories. Slot is 1..65535; renderer must be a nonnegative int.
+    ``selected_crc`` requires ``selected_serial`` and selects one revision.
     No source files, running processes, Steam settings, or remote assets change.
     """
     if type(pine_slot) is not int or not 1 <= pine_slot <= 65535:
         raise ProfileError("PINE slot must be an integer in 1..65535")
     if type(renderer) is not int or renderer < 0:
         raise ProfileError("Renderer must be a nonnegative integer")
-    if selected_serial is not None and not re.fullmatch(
-        r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", selected_serial
+    if selected_serial is not None and (
+        not isinstance(selected_serial, str)
+        or not re.fullmatch(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", selected_serial)
     ):
         raise ProfileError("Invalid selected game serial")
+    if selected_crc is not None:
+        if selected_serial is None:
+            raise ProfileError("selected_crc requires selected_serial")
+        if (
+            not isinstance(selected_crc, str)
+            or not re.fullmatch(r"[0-9A-Fa-f]{8}", selected_crc)
+            or selected_crc == "00000000"
+        ):
+            raise ProfileError(
+                "Invalid selected game CRC: expected eight ASCII hex digits encoding a nonzero value"
+            )
+        selected_crc = selected_crc.upper()
     root, destination = _path(source_root), _path(destination_parent)
     allowed = (root, *(_path(p) for p in allowed_source_dirs))
     if any(_inside(destination, (p,)) or _inside(p, (destination,)) for p in allowed):
@@ -598,27 +640,20 @@ def prepare_profile(
     if selected_serial:
         game_dir = _path(folders.get("gamesettings", root / "gamesettings"))
         input_dir = folders.get("inputprofiles", root / "inputprofiles")
-        if game_dir.exists():
-            for entry in sorted(game_dir.iterdir()):
-                match = re.fullmatch(
-                    re.escape(selected_serial) + r"(?:_([0-9A-Fa-f]{8}))?\.ini",
-                    entry.name,
-                )
-                if not match:
-                    continue
-                game = _ini(read(entry))
-                filename = _game_input_profile(game)
-                if filename is not None and filename not in profiles:
-                    data = read(input_dir / filename)
-                    profiles[filename] = data, _validate_input_profile(data, filename)
+        for entry, active in _selected_game_files(
+            game_dir, selected_serial, selected_crc
+        ):
+            game = _ini(read(entry))
+            filename = _game_input_profile(game)
+            if filename is not None and filename not in profiles:
+                data = read(input_dir / filename)
+                profiles[filename] = data, _validate_input_profile(data, filename)
 
-                path = Path("gamesettings") / entry.name
-                crc = match[1]
-                # The Linux serial-and-CRC lookup uses nonzero uppercase CRCs.
-                if crc and crc == crc.upper() and int(crc, 16):
-                    selected_games.append((path, game, filename))
-                else:
-                    add(path, _dump(game))
+            path = Path("gamesettings") / entry.name
+            if active:
+                selected_games.append((path, game, filename))
+            else:
+                add(path, _dump(game))
 
     if not selected_games:
         _check_pause_binding(
@@ -680,6 +715,8 @@ def prepare_profile(
         "files": {name: _hash(data) for name, data in sorted(files.items())},
         "directories": directories,
     }
+    if selected_crc is not None:
+        manifest.update(selected_serial=selected_serial, selected_crc=selected_crc)
     marker = destination / "profile-manifest.json"
     if destination.exists() and (
         not destination.is_dir() or any(destination.iterdir())
@@ -736,6 +773,9 @@ def main():
     parser.add_argument("--pine-slot", type=int, default=28124)
     parser.add_argument("--renderer", type=int, default=14)
     parser.add_argument("--selected-serial")
+    parser.add_argument(
+        "--selected-crc", help="Eight hex digits; requires --selected-serial"
+    )
     parser.add_argument("--allowed-source-dir", action="append", default=[])
     parser.add_argument("--no-copy-source-settings", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
@@ -748,6 +788,7 @@ def main():
             args.renderer,
             not args.no_copy_source_settings,
             selected_serial=args.selected_serial,
+            selected_crc=args.selected_crc,
             allowed_source_dirs=args.allowed_source_dir,
             dry_run=args.dry_run,
         )
