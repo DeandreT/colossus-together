@@ -57,10 +57,15 @@ For each active actor:
 - P1 may instead supply an explicit native batcher coordinate list. Duplicates
   are deduplicated; this replaces only P1 enumeration, not the callback policy.
 
+After validation, the planner computes each ordinary square's bounds once
+and marks its cells in the existing candidate workspace. It marks mode-5
+spans directly, so repeated or overlapping spans do not add policy calls.
+Policy still runs in row-major order.
+
 The original square clamps upper bounds to `dimension-1` and then uses exclusive
 `<` comparisons (`G+20CD4–20D8C`, also `20A68–20B34`). This omits the last map
 row/column in that path. The planner deliberately preserves that behavior;
-descriptor lists and explicit lists can include those boundary cells.
+descriptor rectangles, mode-5 spans, and explicit lists can include those cells.
 
 Evaluate both layers for both actors. Layer 0 wins if **either** actor desires
 it; otherwise layer 1 wins if either desires it; otherwise `SU_NONE`. This
@@ -77,7 +82,9 @@ a near representation with the other actor's far representation.
   **candidate** extra.
 - P2 mode 5: membership in P2's row spans, independent of radius.
 
-This is separate from enumeration and ignores native states. The integer outer
+Ordinary retention is evaluated separately from selection and can keep both
+layers in the last row or column even when the square selects neither. Retention
+ignores native states. The integer outer
 test `-R <= cell-rounded < R` exactly represents the researched native
 `abs(cell-rounded+0.5) <= R`. It supports a mask before the type-3 unload-first
 path, without executing load/fog code.

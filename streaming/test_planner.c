@@ -199,6 +199,73 @@ static void special_and_states(void)
     assert(!su_choose_layer(0, 0, 0, 0));
 }
 
+static int edge_span_policy(void *user, const su_actor *a, const su_cell *c,
+                            int32_t x, int32_t z, uint32_t layer)
+{
+    static const struct { int32_t x, z; unsigned actor; } visits[] = {
+        {4, 0, 0}, {2, 3, 1}, {3, 3, 0}, {3, 3, 1}, {4, 3, 0}, {4, 3, 1},
+    };
+    const su_actor *actors = user;
+    unsigned visit = calls / 2;
+    (void)c;
+    assert(visit < sizeof(visits) / sizeof(visits[0]));
+    assert(x == visits[visit].x && z == visits[visit].z);
+    assert(a == &actors[visits[visit].actor] && layer == calls % 2);
+    ++calls;
+    return a == &actors[0] && layer == 0;
+}
+
+static void premarked_edges(void)
+{
+    su_input in = setup();
+    in.width = 5;
+    in.height = 4;
+    in.actors[0].active = 0;
+    in.actors[1] = (su_actor){.active = 1, .containing_x = 4, .containing_z = 3,
+                             .rounded_x = 4, .rounded_z = 3, .near_radius = 2};
+    assert(su_plan(&in, &work, &out) == SU_OK && out.candidate_count == 4);
+    for (unsigned z = 0; z < in.height; ++z) {
+        for (unsigned x = 0; x < in.width; ++x) {
+            unsigned i = idx(&in, x, z);
+            assert(out.desired[i] == (x >= 2 && x < 4 && z >= 1 && z < 3 ? 0 : SU_NONE));
+            assert(out.keep_p2[i] == (x >= 2 && z >= 1 ? SU_KEEP_BOTH : 0));
+        }
+    }
+    in.actors[1].near_radius = INT32_MAX;
+    in.actors[1].rounded_x = INT32_MAX;
+    assert(su_plan(&in, &work, &out) == SU_OK && out.candidate_count == 12);
+    in.actors[1].rounded_x = INT32_MIN;
+    calls = 0;
+    assert(su_plan(&in, &work, &out) == SU_OK && out.candidate_count == 0 && calls == 0);
+    assert(out.keep_p2[idx(&in, 4, 3)] == 0);
+
+    const su_rect p1[] = {{3, 3, 2, 1}, {4, 0, 1, 1}};
+    const su_rect p2[] = {{2, 3, 3, 1}, {3, 3, 2, 1}, {2, 3, 3, 1}};
+    in.actors[0] = (su_actor){.active = 1, .mode = 5, .rects = p1, .rect_count = 2};
+    in.actors[1] = (su_actor){.active = 1, .mode = 5, .rects = p2, .rect_count = 3};
+    cells[0].mode = 5;
+    in.policy = edge_span_policy;
+    in.policy_user = in.actors;
+    in.max_candidates = 3;
+    unchanged(&in, SU_CAPACITY);
+    assert(calls == 0);
+    in.max_candidates = 4;
+    assert(su_plan(&in, &work, &out) == SU_OK && calls == 12);
+    assert(out.candidate_count == 4 && out.desired_count == 3);
+    assert(out.desired[idx(&in, 2, 3)] == SU_NONE && out.desired[idx(&in, 4, 3)] == 0);
+    assert(out.keep_p2[idx(&in, 4, 0)] == 0);
+    for (unsigned x = 2; x < 5; ++x) assert(out.keep_p2[idx(&in, x, 3)] == SU_KEEP_BOTH);
+
+    int no = 0;
+    in.policy = policy;
+    in.policy_user = &no;
+    in.actors[0].explicit_coords = 1; /* An empty list overrides even mode 5. */
+    calls = 0;
+    assert(su_plan(&in, &work, &out) == SU_OK && calls == 6);
+    assert(out.candidate_count == 3 && out.desired_count == 0);
+    assert(out.desired[idx(&in, 4, 0)] == SU_NONE && out.keep_p2[idx(&in, 4, 3)] == SU_KEEP_BOTH);
+}
+
 static void rejected(void)
 {
     su_input in = setup();
@@ -331,7 +398,7 @@ static void tiles_and_maximum(void)
 int main(void)
 {
     basic_and_union(); enumeration_and_keep(); special_and_states();
-    rejected(); keep_is_independent(); tiles_and_maximum();
+    premarked_edges(); rejected(); keep_is_independent(); tiles_and_maximum();
     puts("streaming planner checks passed");
     return 0;
 }
