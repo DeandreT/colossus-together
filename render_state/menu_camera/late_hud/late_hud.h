@@ -39,6 +39,16 @@ typedef struct {
     LateHudOrigin origin;
 } LateHudView;
 
+typedef struct {
+    uint64_t frame_id, identity_gen;
+    uint32_t view, actor, dc;
+} LateHudBinding;
+
+typedef struct {
+    LateHudBinding binding;
+    HudSnapshotResult snapshot;
+} LateHudAttempt;
+
 /* The caller supplies the actual state of this consumed split render. The frame,
  * finish window, viewport, DC, origin, bindings and lifetimes must be stable
  * through the entire serialized call. Callbacks cannot yield or reenter. Invalidate
@@ -50,5 +60,10 @@ typedef struct {
  * per eligible view/frame, even if snapshot then reports an invalid bank. */
 int late_hud_draw(LateHudState *, const McdState *, const LateHudFrame *,
                   const LateHudView *, const HudCallbacks *);
+
+/* As above, for LOCAL views only when attempt is supplied. Use a zeroed,
+ * disjoint record for this view. Inspect it read-only after the call. */
+int late_hud_draw_recording(LateHudState *, const McdState *, const LateHudFrame *,
+                            const LateHudView *, const HudCallbacks *, LateHudAttempt *attempt);
 
 #endif

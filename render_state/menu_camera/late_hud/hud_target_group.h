@@ -7,10 +7,7 @@
 
 enum { HUD_TARGET_GROUP_MAX_QWORDS = HUD_CT32_MAX_QWORDS + 8 };
 
-typedef struct {
-    uint64_t frame_id, identity_gen;
-    uint32_t view, actor, dc;
-} HudTargetBinding;
+typedef LateHudBinding HudTargetBinding;
 
 typedef struct {
     HudTargetBinding binding;
@@ -58,5 +55,14 @@ void hud_target_group_end(HudTargetGroup *);
  * the entire attempted frame private, with no retry or fallback. */
 int hud_target_group_take(HudTargetGroup *, const LateHudView *finished,
                           const HudTargetProof *, const HudSavedTargets *);
+
+/* Use instead of the legacy take. Pass this finish's unmodified attempt
+ * record from the ordinary or staged checked-HUD finish. A proven no-draw snapshot and
+ * no stream permits skipping without target/shadow proof; missing evidence
+ * fails. Same ownership and one-take rules. Keep both views private, even
+ * after one take succeeds, until the pair validates. */
+int hud_target_group_take_checked(HudTargetGroup *, const LateHudView *finished,
+                                  const HudTargetProof *, const HudSavedTargets *,
+                                  const LateHudAttempt *);
 
 #endif

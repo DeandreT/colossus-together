@@ -92,20 +92,34 @@ void hud_target_group_end(HudTargetGroup *g)
     g->stage = STREAM_DONE;
 }
 
-int hud_target_group_take(HudTargetGroup *g, const LateHudView *finished,
-                          const HudTargetProof *proof, const HudSavedTargets *saved)
+static int take(HudTargetGroup *g, const LateHudView *finished, const HudTargetProof *proof,
+                const HudSavedTargets *saved, const LateHudAttempt *attempt, int checked)
 {
     if (!g || g->stage == TAKEN) return -1;
     const unsigned stage = g->stage;
     g->stage = TAKEN;
-    if (stage == NO_CHAIN) return hud_ct32_take(&g->writer, NULL);
-    if (stage != BOTH_CHAINS || !is_local(finished, 1) || !proof || !saved) return -1;
+    if (stage == NO_CHAIN && !checked) return hud_ct32_take(&g->writer, NULL);
+    if ((stage != BOTH_CHAINS && stage != NO_CHAIN) || !is_local(finished, 1)) return -1;
     const HudTargetBinding live = binding_of(finished);
-    if (!same_binding(&g->binding, &live) || !same_binding(&live, &proof->binding) ||
+    if (!same_binding(&g->binding, &live)) return -1;
+    const HudFillWidths *fills = NULL;
+    if (checked) {
+        if (!attempt || !same_binding(&live, &attempt->binding)) return -1;
+        const HudSnapshotResult *snapshot = &attempt->snapshot;
+        if (stage == NO_CHAIN) {
+            const HudSnapshotOutcome skip = snapshot->returned ?
+                                            HUD_SNAPSHOT_INVALID : HUD_SNAPSHOT_UNAVAILABLE;
+            if (snapshot->outcome != skip) return -1;
+            return hud_ct32_take(&g->writer, NULL);
+        }
+        if (!snapshot->returned || snapshot->outcome != HUD_SNAPSHOT_DRAW) return -1;
+        fills = &snapshot->fills;
+    }
+    if (!proof || !saved || !same_binding(&live, &proof->binding) ||
         !same_binding(&live, &saved->binding) || saved->context != proof->hud.context ||
         !valid_layout(proof)) return -1;
 
-    const int count = hud_ct32_take(&g->writer, &proof->hud);
+    const int count = hud_ct32_take_matching(&g->writer, &proof->hud, fills);
     if (count <= 0) return -1;
     uint8_t *hud = g->writer.bytes;
     if (g->writer.capacity_qw - (unsigned)count < TARGET_WORDS) {
@@ -131,4 +145,21 @@ int hud_target_group_take(HudTargetGroup *g, const LateHudView *finished,
     const unsigned total = (unsigned)count + 2 * TARGET_WORDS;
     ad(base, 0x0e, UINT64_C(0x1000000000008000) | (total - 1u));
     return (int)total;
+}
+
+int hud_target_group_take(HudTargetGroup *g, const LateHudView *finished,
+                          const HudTargetProof *proof, const HudSavedTargets *saved)
+{
+    return take(g, finished, proof, saved, NULL, 0);
+}
+
+int hud_target_group_take_checked(HudTargetGroup *g, const LateHudView *finished,
+                                  const HudTargetProof *proof, const HudSavedTargets *saved,
+                                  const LateHudAttempt *attempt)
+{
+    if (!g || g->stage == TAKEN) return -1;
+    const int count = take(g, finished, proof, saved, attempt, 1);
+    /* Consume the inner writer even when binding or outcome refused early. */
+    if (count < 0) (void)hud_ct32_take(&g->writer, NULL);
+    return count;
 }

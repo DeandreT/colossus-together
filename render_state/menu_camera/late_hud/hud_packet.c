@@ -81,7 +81,15 @@ static int rectangle(const HudPacketWriter *w, const uint8_t **next, const uint8
     return 1;
 }
 
-static int complete(const HudPacketWriter *w)
+static int fill(const HudPacketWriter *w, const uint8_t **p, const uint8_t *end,
+                unsigned y, uint64_t rgbaq, const unsigned *width)
+{
+    const int present = *p < end && entry_is(*p, 1, rgbaq);
+    if (width && (*width > 120 || present != (*width != 0))) return 0;
+    return !present || rectangle(w, p, end, 16, y, width ? *width : 0, 7, rgbaq);
+}
+
+static int complete(const HudPacketWriter *w, const HudFillWidths *fills)
 {
     const uint8_t *p = w->bytes + 16;
     const uint8_t *end = p + w->writes * 16;
@@ -92,24 +100,20 @@ static int complete(const HudPacketWriter *w)
     p += 80;
     if (!rectangle(w, &p, end, 16, 200, 120, 7, UINT64_C(0x3f80000040181818)) ||
         !rectangle(w, &p, end, 16, 210, 120, 7, UINT64_C(0x3f80000040181818))) return 0;
-    /* Either fill may be absent. Its color identifies it without needing HP
-     * or grip inputs. The backgrounds and player ticks remain mandatory. */
-    if (p < end && entry_is(p, 1, UINT64_C(0x3f8000008030cf40)) &&
-        !rectangle(w, &p, end, 16, 200, 0, 7, UINT64_C(0x3f8000008030cf40))) return 0;
-    if (p < end && entry_is(p, 1, UINT64_C(0x3f800000802090ff)) &&
-        !rectangle(w, &p, end, 16, 210, 0, 7, UINT64_C(0x3f800000802090ff))) return 0;
+    if (!fill(w, &p, end, 200, UINT64_C(0x3f8000008030cf40), fills ? &fills->hp : 0) ||
+        !fill(w, &p, end, 210, UINT64_C(0x3f800000802090ff), fills ? &fills->grip : 0)) return 0;
     if (!rectangle(w, &p, end, 7, 200, 3, 17, UINT64_C(0x3f80000080ffffff))) return 0;
     if (w->view &&
         !rectangle(w, &p, end, 12, 200, 2, 17, UINT64_C(0x3f80000080ffffff))) return 0;
     return p == end;
 }
 
-int hud_packet_take_for_context(HudPacketWriter *w, unsigned context)
+int hud_packet_take_matching(HudPacketWriter *w, unsigned context, const HudFillWidths *fills)
 {
     const unsigned phase = w->phase;
     w->phase = TAKEN;
-    if (phase == IDLE) return 0;
-    if (phase != CLOSED || (context != 1u && context != 2u) || !complete(w)) return -1;
+    if (phase == IDLE) return fills ? -1 : 0;
+    if (phase != CLOSED || (context != 1u && context != 2u) || !complete(w, fills)) return -1;
 
     if (context == 2u) {
         /* complete() proved the original TEST_1, ALPHA_1 and PRIM entries. */
@@ -121,6 +125,11 @@ int hud_packet_take_for_context(HudPacketWriter *w, unsigned context)
     put64(w->bytes + 8, 0x0e);
     put64(w->bytes, UINT64_C(0x1000000000008000) | w->writes);
     return (int)w->writes + 1;
+}
+
+int hud_packet_take_for_context(HudPacketWriter *w, unsigned context)
+{
+    return hud_packet_take_matching(w, context, NULL);
 }
 
 int hud_packet_take(HudPacketWriter *w)

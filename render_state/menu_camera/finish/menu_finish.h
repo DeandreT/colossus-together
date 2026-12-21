@@ -111,6 +111,16 @@ MenuFinishStatus menu_finish_frame(MenuFinishState *, uint64_t frame_id,
                                    uint32_t camera, uint32_t fade_skipped,
                                    const MenuFinishCallbacks *);
 
+/* Ordinary pass with checked LOCAL split HUD groups. Supply two disjoint
+ * attempt records, initialized by this entry on acceptance. drain_view must
+ * independently verify ownership and use hud_target_group_take_checked with
+ * attempts[view->view]; return failure on refusal after closing the verified
+ * finish. Keep the records read-only in callbacks, and both groups private
+ * through validation of both drains. On failure withhold both; no fallback. */
+MenuFinishStatus menu_finish_frame_checked_hud(MenuFinishState *, uint64_t frame_id,
+                                               uint32_t camera, uint32_t fade_skipped,
+                                               const MenuFinishCallbacks *, LateHudAttempt attempts[2]);
+
 /* Opt in only when the scheduler owns both display slots and can keep the
  * earlier one safe and the later one suppressed for the exact N+1 pass.
  * With a pending image, the grant and both callbacks are required to copy;
@@ -150,6 +160,16 @@ MenuFinishStatus menu_finish_slots_begin(MenuFinishSlots *, MenuFinishState *,
                                          uint64_t frame_id, uint32_t camera, uint32_t fade_skipped,
                                          const MenuFinishCallbacks *, const MenuEarlyCopy *early,
                                          MenuSlotOwner owns);
+/* Same slots and early-copy rules, with the checked HUD drain contract above.
+ * Two disjoint records are required; initialized after successful entry and
+ * used only within begin. Initial NOT_READY leaves them untouched. A refused
+ * drain holds the pass and grants no continuation. Keep both groups private
+ * until the owned SUBMIT slot; keep packet storage through its last reader. */
+MenuFinishStatus menu_finish_slots_begin_checked_hud(
+    MenuFinishSlots *, MenuFinishState *, uint64_t frame_id, uint32_t camera, uint32_t fade_skipped,
+    const MenuFinishCallbacks *, const MenuEarlyCopy *early, MenuSlotOwner owns,
+    LateHudAttempt attempts[2]);
+
 /* LATE, COPY, SUBMIT in order. Only SUBMIT can complete with OK. Stale,
  * duplicate or out-of-order calls are refused without advancing the pass.
  * Failure of the required continuation holds even a skipped scene, since

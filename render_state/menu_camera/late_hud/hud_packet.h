@@ -3,6 +3,7 @@
 #define COOP_HUD_PACKET_H
 
 #include <stdint.h>
+#include "hud.h"
 
 enum { HUD_PACKET_QWORD_BYTES = 16, HUD_PACKET_MAX_QWORDS = 24 };
 
@@ -48,5 +49,9 @@ int hud_packet_take(HudPacketWriter *);
  * fails begun work without a valid tag; no HUD begun still skips. There is
  * no retry, cache, resource lifetime or issue authority. */
 int hud_packet_take_for_context(HudPacketWriter *, unsigned context);
+
+/* Target-group plumbing: NULL preserves grammar-only validation. Otherwise
+ * match both fill identities, including absence for each zero width. */
+int hud_packet_take_matching(HudPacketWriter *, unsigned context, const HudFillWidths *);
 
 #endif

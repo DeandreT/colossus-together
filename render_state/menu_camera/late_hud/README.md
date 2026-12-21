@@ -111,8 +111,8 @@ Supply current execution-position HUD state and exact, legal full
 `FRAME`, `ZBUF`, `XYOFFSET`, and `SCISSOR` words for restoring the selected
 context. Use canonical CT32/Z32 wire words: Z32 uses wire PSM 0, not
 PCSX2's internal `0x30`. A matching tuple cannot establish actual live
-allocation or freshness. A wholly omitted optional fill looks absent;
-the caller must guarantee complete forwarding.
+allocation or freshness. With the legacy take, a wholly omitted optional
+fill looks absent; the caller must guarantee complete forwarding.
 
 Reserve up to 42 quadwords at a serialized empty primitive boundary
 without competing access. Keep the whole pass private until validated,
@@ -120,3 +120,23 @@ then use the exact positive length once and retain storage through the
 last read. A missing snapshot skips; failed begun work holds the pass
 without exposure, fallback or retry. Later draws need a fresh nonempty
 tag and fresh vertex attributes. This only encodes bytes.
+
+For exact HP and grip fills, use `menu_finish_frame_checked_hud` for an
+ordinary pass or `menu_finish_slots_begin_checked_hud` for a staged pass,
+and `hud_target_group_take_checked` in each verified drain. Supply two
+disjoint caller-owned records. Each verified LOCAL finish records its
+one snapshot in its own record.
+Keep the records read-only in callbacks: they bind the
+snapshot result, raw vitals and the draw's own integer widths to that finish.
+Take with the corresponding record before closing the window. A recorded
+snapshot rejection or invalid vitals skips only with no forwarded stream;
+a valid snapshot requires a complete group with exactly those two fills,
+including absence for zero widths. Missing or mismatched evidence fails.
+Keep both groups private until both drains succeed; on refusal withhold both
+and fail the pass without retry or permissive take.
+
+For a staged pass, the records are used only during begin, including the
+drains. Initial `NOT_READY` leaves them untouched for the same-pass retry.
+The original early-copy and slot ownership rules apply. Keep the packet
+groups private through UI, LATE, and COPY, and expose them only from the
+owned SUBMIT slot. A failed drain grants no continuation.

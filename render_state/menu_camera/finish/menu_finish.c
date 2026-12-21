@@ -42,7 +42,7 @@ static int still_current(const MenuFinishCallbacks *calls, const LateHudFrame *f
 }
 
 static int split_views(MenuFinishState *state, const MenuFinishCallbacks *calls,
-                       const LateHudFrame *frame, uint32_t camera)
+                       const LateHudFrame *frame, uint32_t camera, LateHudAttempt *attempts)
 {
     state->busy = PASS_WORK_STARTED;
     uint32_t index;
@@ -56,13 +56,15 @@ static int split_views(MenuFinishState *state, const MenuFinishCallbacks *calls,
             return 0;
         }
         view.finish_window_open = 1u;
-        late_hud_draw(&state->hud, &state->decision, frame, &view, calls->hud);
+        LateHudAttempt *attempt = attempts ? &attempts[index] : NULL;
+        late_hud_draw_recording(&state->hud, &state->decision, frame, &view, calls->hud, attempt);
         const int hud_bound = state->hud.attempted_frame == frame->frame_id &&
                               (state->hud.attempted_views & (1u << index)) != 0u;
         /* Close a confirmed finish even after a HUD veto, but let drain_view
          * independently verify ownership before touching the active view. */
         if (!still_current(calls, frame) || calls->drain_view(calls->user, &view) != 1 ||
-            !still_current(calls, frame) || !hud_bound) {
+            !still_current(calls, frame) || !hud_bound ||
+            (attempt && attempt->snapshot.outcome == HUD_SNAPSHOT_MISSING)) {
             return 0;
         }
     }
@@ -70,7 +72,8 @@ static int split_views(MenuFinishState *state, const MenuFinishCallbacks *calls,
 }
 
 static MchBuildMode build_frame(MenuFinishState *state, const MenuFinishCallbacks *calls,
-                               const LateHudFrame *frame, uint32_t camera, uint32_t fade_skipped)
+                               const LateHudFrame *frame, uint32_t camera, uint32_t fade_skipped,
+                               LateHudAttempt *attempts)
 {
     McdState *decision = &state->decision;
     McdRenderAction action;
@@ -92,7 +95,7 @@ static MchBuildMode build_frame(MenuFinishState *state, const MenuFinishCallback
 
     if (action == MCD_RENDER_SPLIT) {
         if (!calls->draw_view || !calls->finish_view || !calls->drain_view ||
-            !calls->hud || !split_views(state, calls, frame, camera)) return MCH_BUILD_UNKNOWN;
+            !calls->hud || !split_views(state, calls, frame, camera, attempts)) return MCH_BUILD_UNKNOWN;
     } else {
         if (action != MCD_RENDER_FULLSCREEN_ORIGINAL || !calls->draw_fullscreen)
             return MCH_BUILD_UNKNOWN;
@@ -233,17 +236,25 @@ static MenuFinishStatus end_call(MenuFinishState *state, MenuFinishStatus status
     return status;
 }
 
+static void init_attempts(LateHudAttempt *attempts)
+{
+    if (!attempts) return;
+    attempts[0] = (LateHudAttempt){0};
+    attempts[1] = (LateHudAttempt){0};
+}
+
 static MenuFinishStatus finish_frame(MenuFinishState *state, uint64_t frame_id,
                                      uint32_t camera, uint32_t fade_skipped,
                                      const MenuFinishCallbacks *calls,
-                                     const MenuEarlyCopy *early)
+                                     const MenuEarlyCopy *early, LateHudAttempt *attempts)
 {
     if (!can_start(state, calls, frame_id, camera, fade_skipped)) return MENU_FINISH_REFUSED;
+    init_attempts(attempts);
     state->busy = PASS_ACTIVE;
     LateHudFrame frame = {0};
     const MenuFinishStatus status = enter_frame(state, calls, frame_id, early, &frame);
     if (status != MENU_FINISH_OK) return end_call(state, status);
-    const MchBuildMode build = build_frame(state, calls, &frame, camera, fade_skipped);
+    const MchBuildMode build = build_frame(state, calls, &frame, camera, fade_skipped, attempts);
     if (!build_matches(state, &frame, build) || !finish_late(state, calls, &frame, build)) {
         if (state->decision.phase != MCD_PHASE_FAILED)
             mcd_invalidate_frame(&state->decision, frame_id, MCD_REASON_REJECTED);
@@ -258,7 +269,16 @@ MenuFinishStatus menu_finish_frame(MenuFinishState *state, uint64_t frame_id,
                                    uint32_t camera, uint32_t fade_skipped,
                                    const MenuFinishCallbacks *calls)
 {
-    return finish_frame(state, frame_id, camera, fade_skipped, calls, NULL);
+    return finish_frame(state, frame_id, camera, fade_skipped, calls, NULL, NULL);
+}
+
+MenuFinishStatus menu_finish_frame_checked_hud(MenuFinishState *state, uint64_t frame_id,
+                                               uint32_t camera, uint32_t fade_skipped,
+                                               const MenuFinishCallbacks *calls,
+                                               LateHudAttempt attempts[2])
+{
+    if (!attempts) return MENU_FINISH_REFUSED;
+    return finish_frame(state, frame_id, camera, fade_skipped, calls, NULL, attempts);
 }
 
 MenuFinishStatus menu_finish_frame_early_copy(MenuFinishState *state, uint64_t frame_id,
@@ -267,13 +287,13 @@ MenuFinishStatus menu_finish_frame_early_copy(MenuFinishState *state, uint64_t f
                                              const MenuEarlyCopy *early)
 {
     if (!early) return MENU_FINISH_REFUSED;
-    return finish_frame(state, frame_id, camera, fade_skipped, calls, early);
+    return finish_frame(state, frame_id, camera, fade_skipped, calls, early, NULL);
 }
 
-MenuFinishStatus menu_finish_slots_begin(MenuFinishSlots *slots, MenuFinishState *state,
-                                         uint64_t frame_id, uint32_t camera, uint32_t fade_skipped,
-                                         const MenuFinishCallbacks *calls, const MenuEarlyCopy *early,
-                                         MenuSlotOwner owns)
+static MenuFinishStatus slots_begin(MenuFinishSlots *slots, MenuFinishState *state,
+                                    uint64_t frame_id, uint32_t camera, uint32_t fade_skipped,
+                                    const MenuFinishCallbacks *calls, const MenuEarlyCopy *early,
+                                    MenuSlotOwner owns, LateHudAttempt *attempts)
 {
     if (!slots || slots->state || !owns || !can_start(state, calls, frame_id, camera, fade_skipped))
         return MENU_FINISH_REFUSED;
@@ -282,7 +302,8 @@ MenuFinishStatus menu_finish_slots_begin(MenuFinishSlots *slots, MenuFinishState
     LateHudFrame frame = {0};
     MenuFinishStatus status = enter_frame(state, calls, frame_id, early, &frame);
     if (status == MENU_FINISH_OK) {
-        const MchBuildMode build = build_frame(state, calls, &frame, camera, fade_skipped);
+        init_attempts(attempts);
+        const MchBuildMode build = build_frame(state, calls, &frame, camera, fade_skipped, attempts);
         if (build_matches(state, &frame, build)) {
             slots->calls = calls;
             slots->owns = owns;
@@ -298,6 +319,23 @@ MenuFinishStatus menu_finish_slots_begin(MenuFinishSlots *slots, MenuFinishState
     }
     slots->state = NULL;
     return end_call(state, status);
+}
+
+MenuFinishStatus menu_finish_slots_begin(MenuFinishSlots *slots, MenuFinishState *state,
+                                         uint64_t frame_id, uint32_t camera, uint32_t fade_skipped,
+                                         const MenuFinishCallbacks *calls, const MenuEarlyCopy *early,
+                                         MenuSlotOwner owns)
+{
+    return slots_begin(slots, state, frame_id, camera, fade_skipped, calls, early, owns, NULL);
+}
+
+MenuFinishStatus menu_finish_slots_begin_checked_hud(
+    MenuFinishSlots *slots, MenuFinishState *state, uint64_t frame_id, uint32_t camera,
+    uint32_t fade_skipped, const MenuFinishCallbacks *calls, const MenuEarlyCopy *early,
+    MenuSlotOwner owns, LateHudAttempt attempts[2])
+{
+    if (!attempts) return MENU_FINISH_REFUSED;
+    return slots_begin(slots, state, frame_id, camera, fade_skipped, calls, early, owns, attempts);
 }
 
 static int waiting(const MenuFinishSlots *slots, uint64_t frame_id)

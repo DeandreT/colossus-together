@@ -8,15 +8,16 @@ enum {
     REQUIRED_STATE_BYTES = 0x150
 };
 
-int late_hud_draw(LateHudState *hud, const McdState *decision,
-                  const LateHudFrame *current, const LateHudView *view,
-                  const HudCallbacks *callbacks) {
+int late_hud_draw_recording(LateHudState *hud, const McdState *decision,
+                            const LateHudFrame *current, const LateHudView *view,
+                            const HudCallbacks *callbacks, LateHudAttempt *attempt) {
     uint32_t bit;
     const uint32_t *state;
 
     if (!hud || !decision || !current || !view || !callbacks ||
         view->finish_window_open != 1u || view->view > 1u ||
         (view->origin != LATE_HUD_ORIGIN_LEGACY && view->origin != LATE_HUD_ORIGIN_LOCAL) ||
+        (attempt && view->origin != LATE_HUD_ORIGIN_LOCAL) ||
         view->frame_id != current->frame_id ||
         view->identity_gen != current->identity_gen ||
         current->frame_id < hud->attempted_frame ||
@@ -43,5 +44,15 @@ int late_hud_draw(LateHudState *hud, const McdState *decision,
         hud->attempted_views = 0u;
     }
     hud->attempted_views |= bit;
-    return coop_draw_hud(callbacks, state);
+    if (attempt) {
+        attempt->binding = (LateHudBinding){current->frame_id, current->identity_gen,
+                                            view->view, view->actor, view->dc};
+    }
+    return coop_draw_hud_recording(callbacks, state, attempt ? &attempt->snapshot : NULL);
+}
+
+int late_hud_draw(LateHudState *hud, const McdState *decision,
+                  const LateHudFrame *current, const LateHudView *view,
+                  const HudCallbacks *callbacks) {
+    return late_hud_draw_recording(hud, decision, current, view, callbacks, NULL);
 }

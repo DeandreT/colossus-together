@@ -37,4 +37,7 @@ typedef struct {
  * subsequent work. This entry only encodes bytes. */
 int hud_ct32_take(HudPacketWriter *, const HudCt32Proof *);
 
+/* Target-group plumbing: the same take with optional exact fill widths. */
+int hud_ct32_take_matching(HudPacketWriter *, const HudCt32Proof *, const HudFillWidths *);
+
 #endif

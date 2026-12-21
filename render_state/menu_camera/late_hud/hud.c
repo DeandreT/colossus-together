@@ -43,8 +43,9 @@ static void rect(const HudCallbacks *c, uint32_t ox, uint32_t oy,
     c->reg(5, xy(x,y,ox,oy));
     c->reg(5, xy(x+w,y+h,ox,oy));
 }
-int coop_draw_hud(const HudCallbacks *c, const void *state) {
-    HudVitals v;
+int coop_draw_hud_recording(const HudCallbacks *c, const void *state, HudSnapshotResult *result) {
+    HudVitals local;
+    HudVitals *v = result ? &result->vitals : &local;
     uint32_t view, actor, dc, height, width, ox, oy, y;
     int hp, grip, layer;
     if (!c || !state || !c->snapshot || !c->get_layer || !c->set_layer ||
@@ -57,10 +58,19 @@ int coop_draw_hud(const HudCallbacks *c, const void *state) {
     height = word(state,0x18)/2;
     if (!actor || !dc || (dc & 15) || width < 144 || width > 2048 ||
         height < 32 || height > 1024) return 0;
-    if (!c->snapshot(actor,&v)) return 0;
-    hp = extent(v.hp,v.hp_max);
-    grip = extent(v.grip,v.grip_max);
+    const int available = c->snapshot(actor, v);
+    if (result) {
+        result->returned = available;
+        result->outcome = available ? HUD_SNAPSHOT_INVALID : HUD_SNAPSHOT_UNAVAILABLE;
+    }
+    if (!available) return 0;
+    hp = extent(v->hp,v->hp_max);
+    grip = extent(v->grip,v->grip_max);
     if (hp < 0 || grip < 0) return 0;
+    if (result) {
+        result->fills = (HudFillWidths){(unsigned)hp, (unsigned)grip};
+        result->outcome = HUD_SNAPSHOT_DRAW;
+    }
     /* DC stores a packed XYOFFSET GS value at +0x60. */
     ox = word((const void *)(uintptr_t)dc,0x60) & 65535;
     oy = word((const void *)(uintptr_t)dc,0x64) & 65535;
@@ -85,4 +95,8 @@ int coop_draw_hud(const HudCallbacks *c, const void *state) {
     c->chain_dc(dc); /* restore cached ordinary render state after custom packet */
     c->set_layer(layer);
     return 1;
+}
+
+int coop_draw_hud(const HudCallbacks *c, const void *state) {
+    return coop_draw_hud_recording(c, state, NULL);
 }

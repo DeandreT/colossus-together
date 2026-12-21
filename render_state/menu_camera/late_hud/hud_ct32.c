@@ -14,7 +14,8 @@ static void ad(uint8_t *bytes, unsigned reg, uint64_t value)
     put64(bytes + 8, reg);
 }
 
-int hud_ct32_take(HudPacketWriter *writer, const HudCt32Proof *proof)
+int hud_ct32_take_matching(HudPacketWriter *writer, const HudCt32Proof *proof,
+                           const HudFillWidths *fills)
 {
     if (!writer) return -1;
     unsigned context = 0;
@@ -23,7 +24,7 @@ int hud_ct32_take(HudPacketWriter *writer, const HudCt32Proof *proof)
         (proof->scanmsk == 0u || proof->scanmsk == 2u || proof->scanmsk == 3u))
         context = proof->context;
 
-    const int taken = hud_packet_take_for_context(writer, context);
+    const int taken = hud_packet_take_matching(writer, context, fills);
     if (taken <= 0) return taken;
 
     const unsigned words = (unsigned)taken;
@@ -48,4 +49,9 @@ int hud_ct32_take(HudPacketWriter *writer, const HudCt32Proof *proof)
     const unsigned total = words + HUD_CT32_EXTRA_QWORDS;
     ad(bytes, 0x0e, UINT64_C(0x1000000000008000) | (total - 1u));
     return (int)total;
+}
+
+int hud_ct32_take(HudPacketWriter *writer, const HudCt32Proof *proof)
+{
+    return hud_ct32_take_matching(writer, proof, NULL);
 }
