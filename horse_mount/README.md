@@ -1,4 +1,17 @@
-# Occupied mount gate
+# Horse mount policy
+
+This package contains two offline-only, source-only components for issue
+[14](https://github.com/DeandreT/colossus-together/issues/14) and issue
+[2](https://github.com/DeandreT/colossus-together/issues/2):
+
+- `ownership.h` / `ownership.c`: game-independent, bounded freestanding C for
+  exclusive pre-mutation mount reservation, reciprocal commit, drained
+  detachment acknowledgement and generation-bound lifecycle transitions. See
+  `OWNERSHIP.md`.
+- `gate.py`: configurable read-only occupied/pending mount gate emitter
+  (described below).
+
+## Occupied mount gate
 
 `gate.py` emits a configurable, offline-only gate and unapplied entry patches.
 There are no game addresses, game bodies, installer, emulator connection or
