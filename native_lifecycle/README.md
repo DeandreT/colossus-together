@@ -59,6 +59,13 @@ final-freed children are skipped without reading memory, already queued children
 requests are therefore observed before the next child. No LIFO free-order
 assumption is used. Successful unpublication enters DRAINING.
 
+The controller checks for settled creation **after** the current inventory
+callback. A complete inventory while `pending_creations` is nonzero does not
+authorize deletion. Both ACTIVE retirement and BUILDING cleanup require a fresh
+inventory at the post-withdrawal safe point, even if the count reached zero
+between pumps. Inventory callbacks are serialized and cannot yield; an unsafe
+or incomplete failure (`-2`) remains quarantined.
+
 Deliver actual final-free acknowledgements through the host allocation registry.
 Only set `allchild_final` after all captured children have final-freed and all
 pending creations have settled. `release_parent` rechecks those lifetimes, then

@@ -13,6 +13,7 @@ static struct {
     unsigned creates, prepare, withdraw, validate, published, retired, restart;
     unsigned locks, unlocks, requests, reads, fail_create;
     int intrinsic_result, allow_ack, fail_prepare, reenter, add_intrinsic;
+    NLObject unlisted_child;
     NLAddress next;
 } m;
 static uint32_t physical(NLAddress a) { return a & 0x1fffffffu; }
@@ -104,6 +105,11 @@ static int validate(void *u, NLContext *c) {
         c->children[c->child_count].object = a;
         c->children[c->child_count++].allocation = nl_bridge_new_allocation(&m.b, a);
         m.add_intrinsic = 0;
+    }
+    if (m.unlisted_child.allocation) {
+        assert(c->child_count < NL_MAX_CHILDREN);
+        c->children[c->child_count++] = m.unlisted_child;
+        m.unlisted_child = (NLObject){0};
     }
     return m.intrinsic_result;
 }
@@ -426,6 +432,10 @@ static void building_cancellation(void) {
         assert(pump() == NL_OK && m.c.phase == NL_ACTIVE && m.published == 1);
     }
 }
+static int fail_unpublish(void *u, NLContext *c) {
+    (void)u; (void)c;
+    return 0;
+}
 static void cancellation_faults(void) {
     unsigned validates;
     setup(); assert(pump() == NL_OK);
@@ -462,6 +472,110 @@ static void cancellation_faults(void) {
     assert(pump() == NL_STALE && !m.locks && !m.requests && !m.published);
     assert(m.c.error == NL_STALE && !nl_controller_resource_permit(&m.d));
     assert(pump() == NL_LATCHED && !m.locks);
+
+    setup(); assert(pump() == NL_OK);
+    m.in.resource_barrier = 1; m.c.fn.unpublish_actor = fail_unpublish;
+    assert(pump() == NL_CALLBACK_FAILED && m.c.cleanup_error == NL_CALLBACK_FAILED);
+    assert(m.locks == 1 && m.requests == 4 && !m.unlocks);
+    validates = m.validate;
+    assert(pump() == NL_LATCHED && m.validate == validates);
+    assert(m.locks == 1 && m.requests == 4 && !nl_controller_resource_permit(&m.d));
+}
+/* Finalization registers the child before the next controller invocation, but
+ * only the inventory callback learns that this exact child belongs to P2. */
+static NLObject complete_child(void) {
+    NLObject child = {m.next, 0};
+    assert(m.c.pending_creations == 1);
+    m.next += 0x100;
+    m.memory[child.object / 4] = child.object;
+    child.allocation = nl_bridge_new_allocation(&m.b, child.object);
+    assert(child.allocation);
+    m.unlisted_child = child;
+    m.c.pending_creations = 0;
+    return child;
+}
+static void finish_inventory_retirement(NLObject late) {
+    uint32_t i;
+    assert(m.c.phase == NL_DRAINING && m.locks == 1 && !m.unlocks);
+    assert(!nl_controller_resource_permit(&m.d));
+    for (i = 0; i < m.c.child_count; ++i) {
+        NLObject child = m.c.children[i];
+        if (child.allocation != late.allocation)
+            assert(nl_bridge_mark_final_free(&m.b, child.object) == 1);
+    }
+    m.allow_ack = 0;
+    assert(pump() == NL_OK);
+    if (late.allocation && m.unlocks) {
+        /* Complete the old path to prove the externally visible failure. */
+        assert(nl_bridge_mark_final_free(&m.b, m.c.actor.object) == 1);
+        assert(pump() == NL_OK && !nl_controller_resource_permit(&m.d));
+        m.allow_ack = 1;
+        assert(pump() == NL_OK);
+        fprintf(stderr, "stale inventory: enumerations=%u, unlocks=%u, permit=%d, late child live=%d\n",
+                m.validate, m.unlocks, nl_controller_resource_permit(&m.d),
+                nl_bridge_lifetime(&m.b, late.object, late.allocation) == NL_LIVE);
+        assert(!m.unlocks);
+    }
+    if (late.allocation) {
+        assert(!m.unlocks && !nl_controller_resource_permit(&m.d));
+        assert(m.memory[(late.object + 4) / 4] & NL_PENDING_DELETE);
+        assert(m.requests == 5); /* parent, three visuals, exact late child */
+        assert(nl_bridge_mark_final_free(&m.b, late.object) == 1);
+        assert(pump() == NL_OK);
+    }
+    assert(m.unlocks == 1 && m.c.phase == NL_WAIT_PARENT_FREE);
+    assert(!m.retired && !nl_controller_resource_permit(&m.d));
+    assert(nl_bridge_mark_final_free(&m.b, m.c.actor.object) == 1);
+    assert(pump() == NL_OK && m.retired == 1);
+    assert(!nl_controller_resource_permit(&m.d));
+    m.allow_ack = 1;
+    assert(pump() == NL_OK && nl_controller_resource_permit(&m.d));
+    assert(m.retired == 2 && !m.restart);
+    assert(pump() == NL_OK && m.locks == 1 && m.unlocks == 1 && m.retired == 2);
+}
+enum { BEFORE_CANCEL, WHILE_CANCEL_PENDING, FIRST_INVENTORY_IN_CLEANUP };
+static void building_inventory_settlement(int timing) {
+    NLObject late = {0};
+    setup();
+    assert(pump() == NL_OK && m.c.phase == NL_BUILDING);
+    m.c.pending_creations = 1;
+    if (timing != FIRST_INVENTORY_IN_CLEANUP)
+        assert(pump() == NL_OK && m.c.phase == NL_BUILDING && m.validate == 1);
+    if (timing == BEFORE_CANCEL) late = complete_child();
+
+    m.in.resource_barrier = 1;
+    assert(pump() == NL_OK && m.withdraw == 1);
+    if (timing != BEFORE_CANCEL) {
+        assert(m.c.phase == NL_BUILDING && !m.locks && !m.requests);
+        if (timing == FIRST_INVENTORY_IN_CLEANUP) assert(m.validate == 1);
+        assert(!nl_controller_resource_permit(&m.d));
+        late = complete_child();
+        assert(pump() == NL_OK);
+    }
+    finish_inventory_retirement(late);
+}
+static void active_inventory_settlement(int has_late_child) {
+    NLObject late = {0};
+    unsigned early_lock;
+    setup(); activate();
+    m.in.resource_barrier = 1;
+    assert(pump() == NL_OK && m.withdraw == 1 && !m.locks);
+    m.c.pending_creations = 1;
+    ++m.in.completed_render;
+    assert(pump() == NL_OK);
+    early_lock = m.locks;
+    if (early_lock)
+        fprintf(stderr, "early ACTIVE retirement: pending=%u, locks=%u, bank READY=%u\n",
+                m.c.pending_creations, m.locks, m.memory[(m.b.config.survival_bank + 16) / 4]);
+    else {
+        assert(m.c.phase == NL_ACTIVE && !m.requests && !nl_controller_resource_permit(&m.d));
+        assert(m.memory[(m.b.config.survival_bank + 16) / 4] == 1);
+    }
+    if (has_late_child) late = complete_child();
+    else m.c.pending_creations = 0;
+    if (!early_lock) assert(pump() == NL_OK);
+    finish_inventory_retirement(late);
+    assert(!early_lock);
 }
 int main(int argc, char **argv) {
     assert(argc == 2);
@@ -478,6 +592,14 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "active-inventory")) active_inventory();
     else if (!strcmp(argv[1], "building-cancellation")) building_cancellation();
     else if (!strcmp(argv[1], "cancellation-faults")) cancellation_faults();
+    else if (!strcmp(argv[1], "inventory-settles-before-cancel"))
+        building_inventory_settlement(BEFORE_CANCEL);
+    else if (!strcmp(argv[1], "inventory-settles-after-cancel"))
+        building_inventory_settlement(WHILE_CANCEL_PENDING);
+    else if (!strcmp(argv[1], "inventory-settles-during-cleanup"))
+        building_inventory_settlement(FIRST_INVENTORY_IN_CLEANUP);
+    else if (!strcmp(argv[1], "active-inventory-settles-with-child")) active_inventory_settlement(1);
+    else if (!strcmp(argv[1], "active-inventory-settles-without-child")) active_inventory_settlement(0);
     else assert(0);
     puts("ok"); return 0;
 }

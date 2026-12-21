@@ -31,6 +31,7 @@ typedef struct {
      * On -1, the ownership inventory must still be complete; use 0 while
      * discovery is incomplete, even during failed-build cleanup. Called during
      * a failed constructor batch too, but only for a known-live parent.
+     * A complete result describes this call; it does not settle pending creations.
      * Visuals are merged here.
      * No scheduler yield or mutation of actor/epoch/canonical is permitted. */
     int (*validate_intrinsics)(void *, NLContext *);
@@ -53,7 +54,7 @@ struct NLController {
     NLResult fault;
     uint32_t initialized, busy, retirement_ack, retiring, view_exposed;
     uint32_t withdrawal_attempted, withdrawn;
-    /* 0 pending inventory, 1 complete, 2 unsafe/quarantined (never auto-retry). */
+    /* 0 pending inventory, 1 complete at the safe point, 2 unsafe (never auto-retry). */
     uint32_t cleanup_discovered;
     uint64_t withdrawn_render;
     uint32_t last_generation, pending_death, handled_death;

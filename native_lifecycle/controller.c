@@ -93,15 +93,16 @@ static NLResult withdraw(NLController *d) {
 static NLResult cleanup(NLController *d) {
     NLResult r, discovery_error = NL_OK;
     int discovered;
-    if (d->cleanup_discovered == 2) return NL_LATCHED;
+    if (d->cleanup_discovered == 2 || d->ctx->cleanup_error) return NL_LATCHED;
     if (!d->withdrawn) {
         r = withdraw(d);
         if (r) return r;
     }
     if (d->view_exposed && d->input.completed_render <= d->withdrawn_render) return NL_OK;
-    /* Provisional construction may still have stock intrinsic children. Inventory
-     * them before holding/deleting the parent, never infer an empty inventory. */
-    if (!d->cleanup_discovered && observed(d, d->ctx->actor) == NL_LIVE) {
+    /* A child can finish creating between pumps. Only discovery at this
+     * post-withdrawal boundary can authorize deletion; never reuse a snapshot. */
+    d->cleanup_discovered = 0;
+    if (observed(d, d->ctx->actor) == NL_LIVE) {
         discovered = d->fn.validate_intrinsics(d->fn.user, d->ctx);
         if (!discovered) return NL_OK;
         if (discovered != 1 && discovered != -1) {
@@ -109,7 +110,7 @@ static NLResult cleanup(NLController *d) {
             if (!d->ctx->error) d->ctx->error = NL_CALLBACK_FAILED;
             return fault(d, NL_CALLBACK_FAILED);
         }
-        d->cleanup_discovered = 1;
+        d->cleanup_discovered = !d->ctx->pending_creations;
         if (discovered == -1) {
             if (!d->ctx->error) {
                 d->ctx->error = NL_CALLBACK_FAILED;
@@ -258,6 +259,7 @@ static NLResult pump(NLController *d) {
         valid = d->fn.validate_intrinsics(d->fn.user, c);
         if (!valid) return NL_OK;
         if (valid != 1) return fault(d, NL_CALLBACK_FAILED);
+        if (c->pending_creations) return NL_OK;
         if (!merge_visuals(c)) return fault(d, NL_STALE);
         if (children_final(d) < 0 || observed(d, c->actor) != NL_LIVE)
             return fault(d, NL_STALE);
@@ -292,8 +294,7 @@ static NLResult pump(NLController *d) {
             return cleanup(d);
         }
         valid = d->fn.validate_intrinsics(d->fn.user, c);
-        if (valid == 1 || valid == -1) d->cleanup_discovered = 1;
-        else if (valid < 0 || valid > 1) d->cleanup_discovered = 2;
+        if (valid < -1 || valid > 1) d->cleanup_discovered = 2;
         if (!merge_visuals(c)) return build_failure(d, NL_STALE);
         if (valid < 0) return build_failure(d, NL_CALLBACK_FAILED);
         if (!valid || c->pending_creations) return NL_OK;
