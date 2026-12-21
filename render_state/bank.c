@@ -16,8 +16,36 @@ static int pointers_overlap(const void *a, size_t an, const void *b, size_t bn) 
     /* Subtraction avoids end-pointer overflow. */
     return x <= y ? y - x < an : x - y < bn;
 }
+/* The two constant call sites keep the envelope out of the small-list loop. */
+static inline __attribute__((always_inline)) rb_result validate_ranges(const rb_bank *b,
+                                                                       int use_envelope) {
+    const rb_config *c = &b->config;
+    uint32_t low = 0, high = 0;
+    if (use_envelope) {
+        /* Storage extents are already valid; gaps still need exact checks. */
+        uint32_t end;
+        low = c->base_storage.address;
+        high = low + c->base_storage.size;
+        if (c->p1_storage.address < low) low = c->p1_storage.address;
+        if (c->metadata_storage.address < low) low = c->metadata_storage.address;
+        end = c->p1_storage.address + c->p1_storage.size;
+        if (end > high) high = end;
+        end = c->metadata_storage.address + c->metadata_storage.size;
+        if (end > high) high = end;
+    }
+    for (uint32_t i = 0; i < b->count; ++i) {
+        const rb_range *r = &b->workspace->original[i];
+        rb_extent e = { r->address, r->size };
+        if (!valid(e)) return RB_BOUNDS;
+        if ((!use_envelope || (e.address < high && low < e.address + e.size)) &&
+            (overlap(e, c->base_storage) || overlap(e, c->p1_storage) ||
+             overlap(e, c->metadata_storage))) return RB_ALIAS;
+    }
+    return RB_OK;
+}
 static rb_result validate(rb_bank *b) {
     uint32_t i;
+    rb_result result;
     rb_config *c = &b->config;
     if (!c->base || !c->p1 || !c->alive || !c->fence || !c->read ||
         !c->write || !b->workspace || !b->count || b->count > RB_MAX_RANGES)
@@ -30,13 +58,8 @@ static rb_result validate(rb_bank *b) {
     if (overlap(c->base_storage, c->p1_storage) ||
         overlap(c->base_storage, c->metadata_storage) ||
         overlap(c->p1_storage, c->metadata_storage)) return RB_ALIAS;
-    for (i = 0; i < b->count; ++i) {
-        rb_range *r = &b->workspace->original[i];
-        rb_extent e = { r->address, r->size };
-        if (!valid(e)) return RB_BOUNDS;
-        if (overlap(e, c->base_storage) || overlap(e, c->p1_storage) ||
-            overlap(e, c->metadata_storage)) return RB_ALIAS;
-    }
+    result = b->count < 128u ? validate_ranges(b, 0) : validate_ranges(b, 1);
+    if (result != RB_OK) return result;
     /* Do not short circuit duplicate owners: every original range is checked. */
     for (i = 0; i < b->count; ++i) {
         rb_range *r = &b->workspace->original[i];
