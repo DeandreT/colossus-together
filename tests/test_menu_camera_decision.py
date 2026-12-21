@@ -13,6 +13,7 @@ from local_config import ee_tool
 
 SOURCE = Path(__file__).resolve().parents[1] / "render_state" / "menu_camera"
 DECISION = SOURCE / "menu_camera_decision.c"
+SHADOW_GEOMETRY = SOURCE / "shadow_geometry.c"
 HANDOFF = SOURCE / "handoff" / "frame_handoff.c"
 COPY_LAYOUT = HANDOFF.with_name("copy_layout.c")
 COPY_PACKET = HANDOFF.with_name("copy_packet.c")
@@ -28,11 +29,12 @@ INCLUDES = ["-I", str(SOURCE), "-I", str(HANDOFF.parent), "-I", str(LATE_HUD.par
     "sources",
     [
         (DECISION, SOURCE / "test_menu_camera_decision.c"),
+        (DECISION, SHADOW_GEOMETRY, SOURCE / "test_shadow_geometry.c"),
         (DECISION, HANDOFF, HANDOFF.with_name("test_handoff.c")),
         (DECISION, LATE_HUD, HUD_HELPER, HUD_TEST),
         (DECISION, HANDOFF, COPY_LAYOUT, COPY_PACKET, LATE_HUD, HUD_HELPER, FINISH, FINISH_TEST),
     ],
-    ids=["decision", "handoff", "late-hud", "finish"],
+    ids=["decision", "shadow-geometry", "handoff", "late-hud", "finish"],
 )
 @pytest.mark.parametrize("sanitize", [False, True], ids=["optimized", "sanitized"])
 def test_menu_camera_host(tmp_path, sanitize, sources):
@@ -122,7 +124,10 @@ def test_menu_camera_freestanding_ee(tmp_path):
         pytest.skip("optional EE compiler unavailable")
 
     objects = []
-    for source in (DECISION, HANDOFF, COPY_LAYOUT, COPY_PACKET, LATE_HUD, HUD_HELPER, FINISH):
+    for source in (
+        DECISION, SHADOW_GEOMETRY, HANDOFF, COPY_LAYOUT, COPY_PACKET, LATE_HUD,
+        HUD_HELPER, FINISH,
+    ):
         obj = tmp_path / (source.stem + ".o")
         subprocess.run(
             [compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
@@ -140,6 +145,6 @@ def test_menu_camera_freestanding_ee(tmp_path):
         check=True,
     )
     nm = subprocess.check_output([compiler, "-print-prog-name=nm"], text=True).strip()
-    for obj in (objects[0], str(combined)):
+    for obj in (objects[0], objects[1], str(combined)):
         undefined = subprocess.check_output([nm, "-u", obj], text=True)
         assert not undefined.strip(), undefined

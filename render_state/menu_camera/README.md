@@ -30,8 +30,16 @@ and again after restoring. The component has no runtime wiring.
   Leave the field zero when the bank cannot be verified. Missing or stale
   confirmations withhold approval. Classification, split, fade-only, and
   entering dirty fullscreen drain/restore do not require a confirmation.
-  The API checks the sequence values; the caller must establish the binding and
-  geometry. Existing drain, lifetime, and lifecycle obligations still apply.
+  The API checks the sequence values. The optional `shadow_geometry.c` helper
+  compares typed observations to independent expectations for the full-origin
+  viewport and writes both confirmations only after all four contexts match.
+  Call it from each evidence read, including after drain or restore; pass a
+  null observation to clear the confirmations when unavailable. Keep the
+  ordinary evidence and callback result semantics: missing geometry alone
+  should not prevent split, fade, or entering the dirty fullscreen path.
+  The caller must still establish binding, packet/context identity, ownership,
+  exclusion, targets, and synchronization. A numeric match attests none of
+  those and does not authorize drawing.
 - Use the action from a successful `mcd_consume_render` as permission to draw.
   The fullscreen fallback from `mcd_query_effective_mode` is not permission to
   draw. Use the effective mode for presentation, HUDs, and effects of the
