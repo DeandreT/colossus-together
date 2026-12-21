@@ -259,3 +259,20 @@ ordinary fallback. Any failure after possible copy work holds the caller;
 unknown completion leaves the issued copy unresolved, and a completed copy
 remains acknowledged even if the later frame check or build fails. No late
 copy or new submission is issued to recover that pass.
+
+## Optional finish intervals
+
+`finish_intervals.h` exposes `mft_run` as an opt-in wrapper for either finish
+entry. The caller owns the record and supplies a bounded, read-only,
+non-yielding monotonic clock using one timebase per pass. Equal ticks are
+valid. A null record bypasses timing. A missing, failed, or regressing clock
+makes durations unusable without changing the finish result; a failed or
+regressing read stops further sampling. Each call resets the record and does
+not retry the pass.
+
+Split-view work runs from draw entry to drain entry, and each drain span ends
+when its callback returns. The copy span measures a call to the copy adapter
+for the prior submission and records its raw result, which may leave completion
+unknown. The remainder is pass elapsed time minus closed spans; it includes
+any unfinished work. These are caller-side elapsed intervals, including
+synchronous waits, not GPU timing. The wrapper grants no display or lifetime rights.

@@ -33,6 +33,7 @@ LATE_HUD = SOURCE / "late_hud" / "late_hud.c"
 HUD_HELPER = LATE_HUD.with_name("hud.c")
 HUD_TEST = LATE_HUD.with_name("test_late_hud.c")
 FINISH = SOURCE / "finish" / "menu_finish.c"
+FINISH_INTERVALS = FINISH.with_name("finish_intervals.c")
 FINISH_TEST = FINISH.with_name("test_menu_finish.c")
 INCLUDES = ["-I", str(SOURCE), "-I", str(HANDOFF.parent), "-I", str(LATE_HUD.parent)]
 
@@ -44,7 +45,8 @@ INCLUDES = ["-I", str(SOURCE), "-I", str(HANDOFF.parent), "-I", str(LATE_HUD.par
         (DECISION, SHADOW_GEOMETRY, SOURCE / "test_shadow_geometry.c"),
         (DECISION, HANDOFF, HANDOFF.with_name("test_handoff.c")),
         (DECISION, LATE_HUD, HUD_HELPER, HUD_TEST),
-        (DECISION, HANDOFF, COPY_LAYOUT, COPY_PACKET, LATE_HUD, HUD_HELPER, FINISH, FINISH_TEST),
+        (DECISION, HANDOFF, COPY_LAYOUT, COPY_PACKET, LATE_HUD, HUD_HELPER,
+         FINISH, FINISH_INTERVALS, FINISH_TEST),
     ],
     ids=["decision", "shadow-geometry", "handoff", "late-hud", "finish"],
 )
@@ -186,7 +188,7 @@ def test_menu_camera_freestanding_ee(tmp_path):
     objects = []
     for source in (
         DECISION, SHADOW_GEOMETRY, HANDOFF, COPY_LAYOUT, COPY_PACKET, LATE_HUD,
-        HUD_HELPER, FINISH,
+        HUD_HELPER, FINISH, FINISH_INTERVALS,
     ):
         objects.append(compile_ee_object(compiler, source, tmp_path))
 
@@ -221,3 +223,9 @@ def test_menu_camera_freestanding_ee(tmp_path):
     for obj in (objects[0], objects[1], str(combined)):
         undefined = subprocess.check_output([nm, "-u", obj], text=True)
         assert not undefined.strip(), undefined
+
+    undefined = subprocess.check_output([nm, "-u", objects[-1]], text=True)
+    assert sorted(line.split()[-1] for line in undefined.splitlines()) == [
+        "menu_finish_frame",
+        "menu_finish_frame_early_copy",
+    ], undefined

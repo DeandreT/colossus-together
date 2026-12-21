@@ -1188,6 +1188,8 @@ static void early_fade_identity_floor(void)
     }
 }
 
+#include "test_finish_intervals.inc"
+
 static void oracle_cases(void)
 {
     uint32_t width, height, p1, p2, dst;
@@ -1271,6 +1273,7 @@ int main(int argc, char **argv)
         early_failure_and_retry();
         early_without_pending();
         early_fade_identity_floor();
+        finish_intervals();
     }
     if (munmap(storage, bytes) != 0) return 1;
     return 0;
@@ -1301,6 +1304,7 @@ int main(int argc, char **argv)
     (void)early_failure_and_retry;
     (void)early_without_pending;
     (void)early_fade_identity_floor;
+    (void)finish_intervals;
     (void)oracle_cases;
     fputs("unsupported test host: requires 32-bit Linux or Linux with MAP_32BIT\n", stderr);
     return 77;
