@@ -2002,9 +2002,10 @@ def test_coop_game_blank_shadows_main_binding_and_cli_reports_failure(
 
 
 _STICK_OPTIONS = _REVISION | {"check_coop_sticks": True}
+_PAD_OPTIONS = _REVISION | {"check_coop_pads": True}
 
 
-@pytest.mark.parametrize("check", [_COOP_OPTIONS, _STICK_OPTIONS])
+@pytest.mark.parametrize("check", [_COOP_OPTIONS, _STICK_OPTIONS, _PAD_OPTIONS])
 @pytest.mark.parametrize("named", [False, True])
 def test_coop_accepts_two_standard_sdl_auto_mappings(source, tmp_path, named, check):
     def standard_pad(pad, device):
@@ -2065,6 +2066,157 @@ def keyboard_sticks(source):
     ini = source / "inis/PCSX2.ini"
     ini.write_text(ini.read_text().replace("[Pad1]\nCross = Keyboard/K\n", bindings))
     return bindings
+
+
+def test_coop_pads_sticks_only_remain_opt_in(source, tmp_path, keyboard_sticks):
+    destination = tmp_path / "absent" / "private"
+    prepare_profile(source, destination, dry_run=True, **_STICK_OPTIONS)
+    with pytest.raises(ProfileError, match=r"supported direct input on pad1/cross"):
+        prepare_profile(source, destination, **_PAD_OPTIONS)
+    assert not destination.parent.exists()
+
+
+@pytest.fixture
+def keyboard_pads(source, keyboard_sticks):
+    buttons = (
+        "Cross", "Circle", "Square", "Triangle", "Up", "Down", "Left", "Right",
+        "L1", "L2", "L3", "R1", "R2", "R3", "Start", "Select",
+    )
+    layout = keyboard_sticks
+    for pad, keys in (
+        (1, tuple("QRSTUVWXYZ012345")),
+        (2, (*"6789", *(f"F{i}" for i in range(2, 13)), "Home")),
+    ):
+        heading = f"[Pad{pad}]\n"
+        layout = layout.replace(
+            heading,
+            heading + "".join(
+                f"{action} = Keyboard/{key}\n"
+                for action, key in zip(buttons, keys, strict=True)
+            ),
+        )
+    ini = source / "inis/PCSX2.ini"
+    ini.write_text(ini.read_text().replace(keyboard_sticks, layout))
+    return layout
+
+
+def test_coop_pads_keyboard_output_unchanged(source, tmp_path, keyboard_pads):
+    destination = tmp_path / "private"
+    manifest = prepare_profile(source, destination, dry_run=True, **_REVISION)
+    assert prepare_profile(source, destination, **_PAD_OPTIONS) == manifest
+    output = snapshot(destination)
+    assert prepare_profile(source, destination, **_REVISION) == manifest
+    assert snapshot(destination) == output
+
+
+@pytest.mark.parametrize(("pad", "key"), [(1, "Q"), (2, "6")])
+@pytest.mark.parametrize("kind", ["missing", "blank", "zero-scale", "disabled-sdl"])
+def test_coop_pads_requires_effective_buttons(
+    source, tmp_path, keyboard_pads, pad, key, kind
+):
+    ini = source / "inis/PCSX2.ini"
+    game = source / "gamesettings/SCUS-97472_C19A374E.ini"
+    if kind == "missing":
+        ini.write_text(ini.read_text().replace(f"Cross = Keyboard/{key}\n", ""))
+    else:
+        override = {
+            "blank": "Cross =\n",
+            "zero-scale": "CrossScale = 0\n",
+            "disabled-sdl": (
+                "Cross = SDL-0/FaceSouth\n[InputSources]\nSDL = false\n"
+            ),
+        }[kind]
+        game.write_text(f"[Pad{pad}]\n{override}")
+    before = snapshot(source)
+    destination = tmp_path / "absent" / "private"
+    prepare_profile(source, destination, dry_run=True, **_STICK_OPTIONS)
+    with pytest.raises(ProfileError, match=rf"supported direct input on pad{pad}/cross"):
+        prepare_profile(source, destination, **_PAD_OPTIONS)
+    assert not destination.parent.exists()
+    assert snapshot(source) == before
+
+
+@pytest.mark.parametrize(
+    ("settings", "error"),
+    [
+        ("[Pad1]\nCircle = Keyboard/Q\n", r"Keyboard/Q.*pad1/cross.*pad1/circle"),
+        ("[Pad1]\nCross = Keyboard/A\n", r"Keyboard/A.*pad1/cross.*pad1/lup"),
+        (
+            "[Pad1]\nCross = SDL-03/-LeftX\nCircle = SDL-3/+LeftX\n",
+            r"SDL-3/-LeftX.*pad1/cross.*SDL-3/\+LeftX.*pad1/circle",
+        ),
+        (
+            "[Pad1]\nCross = SDL-03/-LeftX\n[Pad2]\nCircle = SDL-3/+LeftX\n",
+            r"SDL-3/-LeftX.*pad1/cross.*SDL-3/\+LeftX.*pad2/circle",
+        ),
+        (
+            "[Pad1]\nCross = Keyboard/Q & Keyboard/R\n",
+            r"Keyboard/R.*pad1/cross.*pad1/circle",
+        ),
+    ],
+)
+def test_coop_pads_rejects_shared_controls_before_writing(
+    source, tmp_path, keyboard_pads, settings, error
+):
+    (source / "gamesettings/SCUS-97472_C19A374E.ini").write_text(settings)
+    destination = tmp_path / "absent" / "private"
+    before = snapshot(source)
+    expected = prepare_profile(source, destination, dry_run=True, **_REVISION)
+    assert prepare_profile(source, destination, dry_run=True, **_STICK_OPTIONS) == expected
+    with pytest.raises(ProfileError, match=error):
+        prepare_profile(source, destination, **_PAD_OPTIONS)
+    assert not destination.parent.exists()
+    assert snapshot(source) == before
+
+
+def test_coop_pads_named_map_and_layered_sdl(source, tmp_path, keyboard_pads):
+    profile = source / "inputprofiles/Full.ini"
+    profile.parent.mkdir()
+    profile.write_text(keyboard_pads.replace(
+        "Cross = Keyboard/Q",
+        "Cross = SDL-03/FaceSouth\nCross = SDL-3/FaceSouth\nCross = Keyboard/Q",
+    ))
+    game = source / "gamesettings/SCUS-97472_C19A374E.ini"
+    named = "[EmuCore]\nInputProfileName = Full\n"
+    game.write_text(named + "[Pad1]\nCross = Keyboard/A\n")
+    destination = tmp_path / "absent" / "private"
+    expected = prepare_profile(source, destination, dry_run=True, **_REVISION)
+    assert prepare_profile(source, destination, dry_run=True, **_PAD_OPTIONS) == expected
+
+    profile.write_text(profile.read_text().replace("Cross = Keyboard/Q\n", ""))
+    game.write_text(named + "[Pad1]\nCross = Keyboard/Q\n[InputSources]\nSDL = false\n")
+    before = snapshot(source)
+    with pytest.raises(ProfileError, match=r"supported direct input on pad1/cross"):
+        prepare_profile(source, destination, **_PAD_OPTIONS)
+    assert not destination.parent.exists()
+    assert snapshot(source) == before
+
+
+def test_coop_pads_cli_requires_revision_and_keeps_shortcuts(
+    source, tmp_path, monkeypatch, capsys, keyboard_pads
+):
+    destination = tmp_path / "absent" / "private"
+    argv = ["runtime.profile", str(source), str(destination), "--check-coop-pads"]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit, match="2"):
+        main()
+    assert "check_coop_pads requires selected_serial and selected_crc" in capsys.readouterr().err
+
+    argv += ["--selected-serial", "SCUS-97472", "--selected-crc", "C19A374E"]
+    game = source / "gamesettings/SCUS-97472_C19A374E.ini"
+    game.write_text("[Hotkeys]\nResetVM = Keyboard/Q\n")
+    with pytest.raises(SystemExit, match="2"):
+        main()
+    assert "shortcut overlap: Keyboard/Q is mapped to pad1/cross" in capsys.readouterr().err
+    assert not destination.parent.exists()
+
+    game.write_text("")
+    argv += ["--dry-run"]
+    main()
+    assert json.loads(capsys.readouterr().out) == prepare_profile(
+        source, destination, dry_run=True, **_REVISION
+    )
+    assert not destination.parent.exists()
 
 
 @pytest.mark.parametrize(

@@ -233,6 +233,18 @@ mapping is a button. Same-pad non-stick sharing follows the existing policy.
 Partial layouts remain valid under the older check. This checks configuration
 only and leaves the output and manifest unchanged.
 
+Use `--check-coop-pads` (Python: `check_coop_pads=True`) for a conservative
+full-pad check. It implies both checks above and requires an explicit serial
+and CRC. Each DualShock2 needs enabled direct mappings for all eight stick
+directions and all 16 ordinary buttons: face, D-pad, L1–L3, R1–R3, Start,
+and Select. Analog mode and the pressure modifier are optional; existing
+checks still apply to their bindings. The same physical control cannot drive
+different required actions, even on the same pad or through opposite signs
+of an axis. The exception is opposite signs for opposing directions of one
+logical stick axis on the same pad. Alternatives and aliases for the same
+action are allowed, and individual chord members are checked. This is not
+a requirement to play or proof of hardware, guest, or gameplay behavior.
+
 For hardware-rendering tests without taking over the desktop, use an explicitly
 headless compositor and its own Xwayland display. An Xvfb display alone may not
 provide a Vulkan presentation queue, and software-rendered OpenGL results are

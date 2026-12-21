@@ -147,6 +147,10 @@ _COOP_STICK_OPPOSITES = {
         ("up", "down"), ("down", "up"), ("left", "right"), ("right", "left")
     )
 }
+_COOP_BUTTONS = (
+    "cross", "circle", "square", "triangle", "up", "down", "left", "right",
+    "l1", "l2", "l3", "r1", "r2", "r3", "start", "select",
+)
 _COOP_SDL = re.compile(
     rf"SDL-([0-9]+)/({_SDL_BUTTONS}|{_COOP_STICK_AXIS}|\+(?:Left|Right)Trigger)"
 )
@@ -614,12 +618,17 @@ def _check_coop_shortcuts(pad1, pad2, hotkey_layers):
             break  # An explicit blank also shadows the lower hotkey layer.
 
 
-def _check_coop_sticks(actions):
+def _check_coop_actions(actions, *, full_pads):
+    required = tuple(_COOP_STICK_OPPOSITES)
+    label = "sticks"
+    if full_pads:
+        required += _COOP_BUTTONS
+        label = "pads"
     for pad in ("pad1", "pad2"):
-        for direction in _COOP_STICK_OPPOSITES:
-            if (pad, direction) not in actions:
+        for action in required:
+            if (pad, action) not in actions:
                 raise ProfileError(
-                    f"Co-op sticks require a supported direct input on {pad}/{direction}"
+                    f"Co-op {label} require a supported direct input on {pad}/{action}"
                 )
 
     by_control = {}
@@ -627,26 +636,34 @@ def _check_coop_sticks(actions):
         for key in keys:
             by_control.setdefault(_coop_event_key(key), []).append((pad, action, key))
 
+    overlap = "pad" if full_pads else "stick"
     for routes in by_control.values():
         for pad, direction, key in routes:
-            if direction not in _COOP_STICK_OPPOSITES:
+            if direction not in required:
                 continue
             for other_pad, action, other_key in routes:
+                # Preserve the stick check against other-pad modifiers too.
+                if action not in required and (
+                    pad == other_pad or direction not in _COOP_STICK_OPPOSITES
+                ):
+                    continue
                 if pad == other_pad:
-                    if direction == action or action not in _COOP_STICK_OPPOSITES:
+                    if direction == action:
                         continue
                     if (
-                        action == _COOP_STICK_OPPOSITES[direction]
+                        action == _COOP_STICK_OPPOSITES.get(direction)
                         and other_key == _coop_opposite_stick_key(key)
                     ):
                         continue
                 raise ProfileError(
-                    f"Co-op stick overlap: {key} ({pad}/{direction}) and "
+                    f"Co-op {overlap} overlap: {key} ({pad}/{direction}) and "
                     f"{other_key} ({other_pad}/{action}) use the same physical control"
                 )
 
 
-def _check_coop_bindings(controls, layers, *, hotkey_layers, check_sticks=False):
+def _check_coop_bindings(
+    controls, layers, *, hotkey_layers, check_sticks=False, check_pads=False,
+):
     """Check configured direct input identities on the two emulated main slots."""
     pads = {}
     actions = {}
@@ -767,13 +784,13 @@ def _check_coop_bindings(controls, layers, *, hotkey_layers, check_sticks=False)
                     f"{opposite} ({location}), clearing that action while {driver} is held"
                 )
     for section in pads:
-        if section not in pads_with_actions:
+        if section not in pads_with_actions and not check_pads:
             raise ProfileError(
                 f"Co-op bindings require a supported direct input on {section}"
             )
     _check_coop_shortcuts(pads["pad1"], pads["pad2"], hotkey_layers)
     if check_sticks:
-        _check_coop_sticks(actions)
+        _check_coop_actions(actions, full_pads=check_pads)
 
 
 def _set_main_pause(config, alternatives):
@@ -861,6 +878,7 @@ def prepare_profile(
     dry_run=False,
     check_coop_bindings=False,
     check_coop_sticks=False,
+    check_coop_pads=False,
     enable_pine=True,
 ):
     """Return a JSON-safe manifest with source and copied-file SHA-256 hashes.
@@ -871,6 +889,7 @@ def prepare_profile(
     ``selected_crc`` requires ``selected_serial`` and selects one revision.
     ``check_coop_bindings`` checks configured Pad1/Pad2 inputs for that revision.
     ``check_coop_sticks`` also requires complete, independent stick directions.
+    ``check_coop_pads`` also requires all ordinary buttons and no shared controls.
     ``enable_pine=False`` disables PINE in the generated settings.
     No source files, running processes, Steam settings, or remote assets change.
     """
@@ -880,9 +899,12 @@ def prepare_profile(
         raise ProfileError("enable_pine must be a bool")
     if type(renderer) is not int or renderer < 0:
         raise ProfileError("Renderer must be a nonnegative integer")
+    check_coop_sticks = check_coop_sticks or check_coop_pads
     check_coop_bindings = check_coop_bindings or check_coop_sticks
     if check_coop_bindings and (selected_serial is None or selected_crc is None):
         check = "check_coop_sticks" if check_coop_sticks else "check_coop_bindings"
+        if check_coop_pads:
+            check = "check_coop_pads"
         raise ProfileError(
             f"{check} requires selected_serial and selected_crc"
         )
@@ -1129,6 +1151,7 @@ def prepare_profile(
                 (base_entries,),
                 hotkey_layers=(("main INI", base_entries),),
                 check_sticks=check_coop_sticks,
+                check_pads=check_coop_pads,
             )
     extend_profiles = set()
     for path, game, alternatives, filename in selected_games:
@@ -1161,6 +1184,7 @@ def prepare_profile(
                 pad_layers,
                 hotkey_layers=hotkey_layers,
                 check_sticks=check_coop_sticks,
+                check_pads=check_coop_pads,
             )
         data = _dump(game, alternatives)
         if add_pause:
@@ -1272,6 +1296,11 @@ def main():
         action="store_true",
         help="Require independent movement and camera bindings; implies --check-coop-bindings",
     )
+    parser.add_argument(
+        "--check-coop-pads",
+        action="store_true",
+        help="Require complete, independent DualShock2 mappings; implies --check-coop-sticks",
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     try:
@@ -1287,6 +1316,7 @@ def main():
             dry_run=args.dry_run,
             check_coop_bindings=args.check_coop_bindings,
             check_coop_sticks=args.check_coop_sticks,
+            check_coop_pads=args.check_coop_pads,
             enable_pine=args.enable_pine,
         )
     except (ProfileError, OSError) as exc:
