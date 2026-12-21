@@ -270,7 +270,10 @@ void sp_begin(void *ctx)
         if (i && !actor_position(p, p->refs[i].actor, p->position[i])) goto done;
         if (!coordinates(p, i)) goto done;
     }
-    if (same_refs(p)) p->snapshot_valid = 1;
+    if (same_refs(p)) {
+        p->admission_denied = 0;
+        p->snapshot_valid = 1;
+    }
 done:
     p->busy = 0;
 }
@@ -415,13 +418,41 @@ static void submit_plan(sp_provider *p)
     p->submitted = 1;
 }
 
-void sp_submit(void *ctx, const sp_batch_args *args)
+typedef struct {
+    sp_admit_plan decide;
+    void *user;
+} sp_admission;
+
+static void dispatch(void *ctx, const sp_batch_args *args, int require_args,
+                     const sp_admission *admission)
 {
     sp_provider *p = (sp_provider *)ctx;
     if (!enter(p)) return;
-    if (!args) fault(p, SP_BATCH);
-    else if (!p->submitted && make_plan(p, args)) submit_plan(p);
+    if (p->admission_denied) goto done;
+    if (require_args && !args) fault(p, SP_BATCH);
+    else if (!p->submitted && make_plan(p, args)) {
+        if (admission && p->plan.desired_count) {
+            if (p->fault != SP_OK) goto done;
+            if (!admission->decide ||
+                admission->decide(admission->user, &p->plan, p->iteration,
+                                  p->config.width, p->config.height) != 1) {
+                p->admission_denied = 1;
+                goto done;
+            }
+            if (p->fault != SP_OK) goto done;
+        }
+        submit_plan(p); /* Revalidates the owner and plan epoch before the first tile call. */
+    }
+done:
     clear_scope(p); p->busy = 0;
+}
+
+void sp_submit(void *ctx, const sp_batch_args *args) { dispatch(ctx, args, 1, 0); }
+
+void sp_submit_checked(void *ctx, const sp_batch_args *args, sp_admit_plan decide, void *user)
+{
+    const sp_admission admission = {decide, user};
+    dispatch(ctx, args, 1, &admission);
 }
 
 static int refresh_p2(sp_provider *p, float saved_pos[4], int32_t saved_coords[4])
@@ -504,6 +535,7 @@ uint32_t sp_keep_record(void *ctx, uint32_t record)
     uint32_t x, z, layer, current;
     if (!p || p->fault != SP_OK) return 1;
     if (!enter(p)) return 1;
+    if (p->admission_denied) goto hold;
     if (!p->plan_valid || p->keep_stale || !plan_epoch(p)) { fault(p, SP_NO_ITERATION); goto hold; }
     if (!word(p, record, &x) || !word(p, record + 4, &z) || !word(p, record + 8, &layer)) goto hold;
     if (x >= p->config.width || z >= p->config.height || layer > 1 ||
@@ -517,12 +549,12 @@ hold:
     return 1;
 }
 
-void sp_fallback(void *ctx)
+void sp_fallback(void *ctx) { dispatch(ctx, 0, 0, 0); }
+
+void sp_fallback_checked(void *ctx, sp_admit_plan decide, void *user)
 {
-    sp_provider *p = (sp_provider *)ctx;
-    if (!enter(p)) return;
-    if (!p->submitted && make_plan(p, 0)) submit_plan(p);
-    clear_scope(p); p->busy = 0;
+    const sp_admission admission = {decide, user};
+    dispatch(ctx, 0, 0, &admission);
 }
 
 size_t sp_storage_size(void) { return sizeof(sp_provider); }

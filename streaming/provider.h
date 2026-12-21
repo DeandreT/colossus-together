@@ -89,6 +89,7 @@ typedef struct SP_ALIGN {
     sp_native_coord native_coords[256] SP_ALIGN;
     uint32_t keep_stale, prior_keep_valid;
     uint8_t prior_keep_p2[SU_MAX_CELLS];
+    uint32_t admission_denied; /* Hold all records until a successful sp_begin. */
 } sp_provider;
 
 /* Initialization/reset only at an installer-owned quiescent boundary. Faults
@@ -117,5 +118,17 @@ void sp_refresh_keep(void *);
 /* A zero keep result alone does not authorize releasing any resource. */
 uint32_t sp_keep_record(void *, uint32_t record);
 void sp_fallback(void *);
+
+/* Checked entries invoke decide once on the actual complete nonempty plan,
+ * before opening any batch scope. The plan is borrowed only for this call.
+ * The decision must be synchronous: no yielding, mutation or provider reentry.
+ * Exactly 1 permits dispatch; NULL or any other result holds every record and
+ * blocks both checked and unchecked submission for this iteration. Empty
+ * plans complete as before. Approval is not a reservation or batch completion;
+ * external obligations persist across suspension and any later fault. */
+typedef int (*sp_admit_plan)(void *, const su_output *, uint32_t iteration,
+                             uint32_t width, uint32_t height);
+void sp_submit_checked(void *, const sp_batch_args *, sp_admit_plan, void *user);
+void sp_fallback_checked(void *, sp_admit_plan, void *user);
 
 #endif

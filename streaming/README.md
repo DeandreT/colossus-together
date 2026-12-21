@@ -111,6 +111,24 @@ batcher grid is at most 256 words / 1024 bytes. This avoids a world-spanning
 sparse union bounding box on the stream thread stack. Coordinates here have
 8-byte C stride; the adapter must encode the native batcher's **16-byte stride**.
 
+### Checked provider submission
+
+Callers that require admission must use `sp_submit_checked` and
+`sp_fallback_checked` on every route before the first submission; an unchecked
+dispatch cannot be checked retroactively. For a valid nonempty selection, the
+provider calls the decision callback once with the complete plan it will tile.
+The plan is borrowed for that call only. Decide synchronously without yielding,
+retaining the plan address, mutating the plan or provider, or reentering it.
+
+Only `1` permits dispatch. A missing callback or any other result submits no
+batches and holds every record, even after a keep-only refresh. Checked and
+unchecked dispatch stay blocked until the next successful `sp_begin`. An empty
+plan needs no decision. Existing provider faults stay sticky.
+
+Approval does not reserve capacity or authorize resource release. The caller
+must maintain any external authority across suspension and reconcile it after
+a fault; the provider cannot roll back earlier batches.
+
 Still required for live integration:
 
 1. Verified map/descriptor adapters, actor generation and position snapshots,
