@@ -78,3 +78,21 @@ A zero-packet snapshot skip needs no extra restore. At a serialized
 boundary with no primitive in progress, preserve the group's setup, HUD
 and restoration order and start subsequent work with a fresh nonempty
 GIFtag.
+
+### Optional active-split CT32 take
+
+At the verified drain, `hud_ct32_take` replaces the legacy take for an
+independently attested LOCAL 512×224 CT32 target with `FBMSK=0xff000000`
+and masked depth writes. Verify the target, DC, context and offsets
+independently of the scene or player, and supply a current effective
+shadow. It encodes one tag, clears PABE and SCANMSK for the HUD, then
+restores their saved values and the six extra words with saved AC last.
+
+The caller owns separate full target setup and restoration. Keep the
+whole group private at a serialized empty primitive boundary until the
+drain accepts it, then use the exact taken length once. No snapshot
+needs no proof. A failed take withholds the group; do not expose it,
+fall back, or retry uncertain begun work. Keep storage through the
+last reader and start subsequent draws with a fresh nonempty GIFtag
+and fresh vertex attributes. This only encodes bytes; it does not
+activate rendering or establish live or hidden state.

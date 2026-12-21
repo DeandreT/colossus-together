@@ -1,21 +1,24 @@
 /* SPDX-License-Identifier: MIT */
 #include "hud_packet.h"
 #include "hud_extra_restore.h"
+#include "hud_ct32.h"
 
 #include <math.h>
 
 typedef struct { uint64_t id, value; } HudTestRegister;
 typedef struct { HudTestRegister data[23]; unsigned count; } HudTestStream;
 typedef struct { HudVitals vitals; unsigned hp, grip, ready; } HudTestCase;
+enum HudCt32Test { CT32_OFF, CT32_VALID, CT32_SHORT, CT32_NO_PROOF, CT32_OFFSET, CT32_SHADOW };
 typedef struct {
     Fixture base;
     HudTestCase cases[2];
     HudTestStream expect;
     HudPacketWriter writer;
-    _Alignas(16) uint8_t backing[26 * HUD_PACKET_QWORD_BYTES];
+    _Alignas(16) uint8_t backing[(HUD_CT32_MAX_QWORDS + 2) * HUD_PACKET_QWORD_BYTES];
     unsigned caps[2], regs[2], snapshots[2], chains[2], packets[2], refuse;
     const unsigned *contexts;
     const HudExtraShadow *const *shadows;
+    enum HudCt32Test ct32;
 } HudTestFixture;
 
 static void hud_test_add(HudTestStream *s, uint64_t id, uint64_t value)
@@ -146,12 +149,28 @@ static int hud_test_draw(void *user, const LateHudFrame *frame, uint32_t incomin
     uint8_t *packet = f->backing + 16;
     memset(packet + 16, 0xa5, sizeof f->backing - 32);
     f->expect = hud_test_expected(view, f->cases[view].hp, f->cases[view].grip);
-    const unsigned capacity = view == 1 && f->refuse ? f->expect.count : f->expect.count + 1;
+    unsigned capacity = f->expect.count + 1;
+    if (f->ct32) capacity += HUD_CT32_EXTRA_QWORDS;
+    if (view == 1 && (f->refuse || f->ct32 == CT32_SHORT)) --capacity;
     f->caps[view] = capacity;
     /* Reuse the buffer only after the previous view's CPU reader is done. */
     hud_packet_prepare(&f->writer, packet, capacity, view, dc[view][0x60 / 4], dc[view][0x64 / 4]);
     hud_test_tag_clear(packet);
     return 1;
+}
+
+static void hud_test_restore_words(const uint8_t *restore, unsigned context, const HudExtraShadow *saved)
+{
+    const HudTestRegister expected[] = {
+        {0x46u + context, saved->test}, {0x41u + context, saved->alpha},
+        {0x46, saved->colclamp}, {0x00, saved->effective_prim},
+        {0x01, saved->rgbaq}, {0x1a, saved->prmodecont},
+    };
+    for (unsigned i = 0; i < HUD_EXTRA_RESTORE_QWORDS; ++i) {
+        const uint8_t *entry = restore + i * HUD_PACKET_QWORD_BYTES;
+        hud_test_bytes(entry, expected[i].value);
+        hud_test_bytes(entry + 8, expected[i].id); /* No PRMODE or draw kick. */
+    }
 }
 
 static int hud_test_restore(const HudTestFixture *f, unsigned view, unsigned context)
@@ -168,19 +187,71 @@ static int hud_test_restore(const HudTestFixture *f, unsigned view, unsigned con
     assert(words == HUD_EXTRA_RESTORE_QWORDS && saved);
     /* The HUD established AC=1; the restore must keep it through PRIM. */
     hud_test_bytes(f->backing + 3 * HUD_PACKET_QWORD_BYTES, 1);
-    const HudTestRegister expected[] = {
-        {0x46u + context, saved->test}, {0x41u + context, saved->alpha},
-        {0x46, saved->colclamp}, {0x00, saved->effective_prim},
-        {0x01, saved->rgbaq}, {0x1a, saved->prmodecont},
-    };
-    for (unsigned i = 0; i < words; ++i) {
-        const uint8_t *entry = restore + i * HUD_PACKET_QWORD_BYTES;
-        hud_test_bytes(entry, expected[i].value);
-        hud_test_bytes(entry + 8, expected[i].id); /* No PRMODE or draw kick. */
-    }
+    hud_test_restore_words(restore, context, saved);
     hud_test_canary(area, 0, HUD_PACKET_QWORD_BYTES);
     hud_test_canary(area, (1 + words) * HUD_PACKET_QWORD_BYTES, sizeof area);
     return 1;
+}
+
+static HudTestStream hud_test_selected(HudTestStream expected, unsigned context)
+{
+    if (context == 2) {
+        expected.data[0].id = 0x48;     /* TEST_2 */
+        expected.data[3].id = 0x43;     /* ALPHA_2 */
+        expected.data[4].value = 0x246; /* PRIM.CTXT */
+    }
+    return expected;
+}
+
+static int hud_test_ct32_drain(HudTestFixture *f, unsigned index, unsigned context, int hide)
+{
+    const enum HudCt32Test defect = index == 1 ? f->ct32 : CT32_VALID;
+    const uint8_t *packet = f->backing + 16;
+    const HudTestStream expected = hud_test_selected(f->expect, context);
+    const unsigned legacy = expected.count + 1;
+    HudExtraShadow saved = {
+        .test = 0x50001, .alpha = UINT64_C(0x2000000064), .colclamp = 0,
+        .effective_prim = context == 1 ? 0x206 : 0x006, .prmodecont = 0,
+        .rgbaq = UINT64_C(0x4020000011223344), .context = context,
+    };
+    HudCt32Proof proof = {&saved, context, 1, index ? 3u : 2u,
+                         dc[index][0x60 / 4], dc[index][0x64 / 4]};
+    if (defect == CT32_OFFSET) ++proof.offset_x;
+    if (defect == CT32_SHADOW) saved.context = 3 - context;
+    const int words = hud_ct32_take(&f->writer, hide || defect == CT32_NO_PROOF ? NULL : &proof);
+    if (hide) {
+        assert(words == 0);
+        hud_test_tag_clear(packet);
+    } else if (defect != CT32_VALID) {
+        assert(words == -1);
+        hud_test_tag_clear(packet);
+        if (defect == CT32_SHORT) assert(legacy == 24 && f->caps[index] == 33);
+        /* These faults occur after the legacy payload was accepted privately. */
+        hud_test_payload(packet, defect == CT32_SHORT || defect == CT32_SHADOW ? &expected : &f->expect);
+        hud_test_canary(f->backing, 16 * (1 + legacy), sizeof f->backing);
+    } else {
+        assert(words == (int)legacy + 10);
+        hud_test_bytes(packet, UINT64_C(0x1000000000008000) + (unsigned)words - 1);
+        hud_test_bytes(packet + 8, 0x0e);
+        hud_test_bytes(packet + 16, 0);
+        hud_test_bytes(packet + 24, 0x49);
+        hud_test_bytes(packet + 32, 0);
+        hud_test_bytes(packet + 40, 0x22);
+        hud_test_payload(packet + 32, &expected);
+        const uint8_t *tail = packet + (legacy + 2u) * 16;
+        hud_test_bytes(tail, proof.pabe);
+        hud_test_bytes(tail + 8, 0x49);
+        hud_test_bytes(tail + 16, proof.scanmsk);
+        hud_test_bytes(tail + 24, 0x22);
+        hud_test_restore_words(tail + 32, context, &saved);
+        f->packets[index] = (unsigned)words; /* Still private until the pass can submit. */
+    }
+    uint8_t before[sizeof f->backing];
+    memcpy(before, f->backing, sizeof before);
+    assert(hud_ct32_take(&f->writer, &proof) == -1);
+    assert(hud_packet_take(&f->writer) == -1);
+    assert(memcmp(before, f->backing, sizeof before) == 0);
+    return words >= 0;
 }
 
 static int hud_test_drain(void *user, const LateHudView *view)
@@ -196,6 +267,13 @@ static int hud_test_drain(void *user, const LateHudView *view)
     assert(f->chains[index] == (hide ? 0u : 2u));
     hud_test_tag_clear(packet);
     if (f->contexts && !hide) hud_test_payload(packet, &f->expect);
+    if (f->ct32) {
+        const int accepted = hud_test_ct32_drain(f, index, context, hide);
+        hud_test_canary(f->backing, 0, 16);
+        hud_test_canary(f->backing, 16 * (1 + (hide ? 1 : f->caps[index])), sizeof f->backing);
+        assert(drain_view(user, view));
+        return accepted;
+    }
     const int words = f->contexts ? hud_packet_take_for_context(&f->writer, context) :
                                    hud_packet_take(&f->writer);
     int restored = 1;
@@ -206,12 +284,7 @@ static int hud_test_drain(void *user, const LateHudView *view)
     } else {
         const HudTestCase c = f->cases[index];
         assert(words == 15 + 3 * ((int)index + !!c.hp + !!c.grip));
-        HudTestStream expected = f->expect;
-        if (context == 2u) {
-            expected.data[0].id = 0x48;     /* TEST_2 */
-            expected.data[3].id = 0x43;     /* ALPHA_2 */
-            expected.data[4].value = 0x246; /* PRIM.CTXT */
-        }
+        const HudTestStream expected = hud_test_selected(f->expect, context);
         hud_test_validate(packet, (unsigned)words, &expected);
         if (f->shadows) {
             restored = hud_test_restore(f, index, context);
@@ -229,9 +302,9 @@ static int hud_test_drain(void *user, const LateHudView *view)
     return words >= 0 && restored;
 }
 
-static void hud_test_group(HudTestCase p1, HudTestCase p2, unsigned refuse,
-                           const unsigned contexts[2], const HudExtraShadow *const shadows[2],
-                           int expect_hold)
+static void hud_test_group_with_ct32(HudTestCase p1, HudTestCase p2, unsigned refuse,
+                                    const unsigned contexts[2], const HudExtraShadow *const shadows[2],
+                                    int expect_hold, enum HudCt32Test ct32)
 {
     HudTestFixture f = {0};
     MenuFinishCallbacks calls = setup(&f.base);
@@ -247,6 +320,7 @@ static void hud_test_group(HudTestCase p1, HudTestCase p2, unsigned refuse,
     f.refuse = refuse;
     f.contexts = contexts;
     f.shadows = shadows;
+    f.ct32 = ct32;
     memset(f.backing, 0xa5, sizeof f.backing);
     const MenuFinishStatus result = menu_finish_frame(&f.base.state, 1, camera, 0, &calls);
     assert(f.base.state.hud.attempted_frame == 1 && f.base.state.hud.attempted_views == 3);
@@ -260,6 +334,13 @@ static void hud_test_group(HudTestCase p1, HudTestCase p2, unsigned refuse,
         assert(result == MENU_FINISH_OK && f.base.submitted.frame_id == 1 &&
                f.base.state.handoff.phase == MCH_PENDING_COPY);
     }
+}
+
+static void hud_test_group(HudTestCase p1, HudTestCase p2, unsigned refuse,
+                           const unsigned contexts[2], const HudExtraShadow *const shadows[2],
+                           int expect_hold)
+{
+    hud_test_group_with_ct32(p1, p2, refuse, contexts, shadows, expect_hold, CT32_OFF);
 }
 
 static void hud_test_frame(HudTestCase p1, HudTestCase p2, unsigned refuse,
@@ -404,6 +485,13 @@ static void hud_packet_cases(void)
     hud_test_reject_substituted(1);
     hud_test_reject_substituted(2);
     hud_test_restore_cases(tests[6][0], tests[8][1]);
+    const unsigned c12[] = {1, 2}, c21[] = {2, 1};
+    hud_test_group_with_ct32(tests[4][0], tests[4][1], 0, c21, NULL, 0, CT32_VALID);
+    hud_test_group_with_ct32(tests[1][0], tests[1][1], 0, c12, NULL, 0, CT32_VALID);
+    hud_test_group_with_ct32(tests[0][0], tests[0][1], 0, c21, NULL, 0, CT32_VALID);
+    hud_test_group_with_ct32(tests[7][0], tests[8][1], 0, c12, NULL, 0, CT32_VALID);
+    for (enum HudCt32Test defect = CT32_SHORT; defect <= CT32_SHADOW; ++defect)
+        hud_test_group_with_ct32(tests[6][0], tests[6][1], 0, c12, NULL, 1, defect);
     for (unsigned view = 0; view < 2; ++view) {
         dc[view][0x60 / 4] = offsets[view][0];
         dc[view][0x64 / 4] = offsets[view][1];
