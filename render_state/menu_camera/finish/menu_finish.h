@@ -13,13 +13,18 @@ typedef struct {
     uint32_t busy; /* Internal call/terminal hold state; no caller reset. */
 } MenuFinishState;
 
+enum { MENU_CURRENT_UNAVAILABLE = 2 };
+
 typedef struct {
     void *user;
     McdCallbacks decision;
     const HudCallbacks *hud;
 
-    /* Read fresh authoritative frame/publication/identity; return 0 when
-     * current evidence or continued eligibility cannot be attested. */
+    /* Return 1 for fresh authoritative frame/publication/identity, or 0 for
+     * failure (including known ineligibility). Return MENU_CURRENT_UNAVAILABLE
+     * only when no evidence was obtained; leave the zero-initialized output
+     * untouched. Only the first read in an exact pending-copy pass can defer
+     * entry on that result. Later reads still require 1. */
     int (*current)(void *user, LateHudFrame *out);
 
     /* A successful draw_view returns the actual current view bindings with a
@@ -61,7 +66,8 @@ typedef enum {
     MENU_FINISH_REFUSED,
     MENU_FINISH_BUILD_FAILED,
     MENU_FINISH_COPY_FAILED,
-    MENU_FINISH_SUBMIT_FAILED
+    MENU_FINISH_SUBMIT_FAILED,
+    MENU_FINISH_NOT_READY
 } MenuFinishStatus;
 
 /* One ordinary scheduler pass. fade_skipped is affirmative evidence that the
@@ -74,6 +80,9 @@ typedef enum {
  * Missing decision drain/restore callbacks refuse that operation.
  * Nested HudCallbacks follow the HUD contract: snapshot reports failure
  * with zero, get_layer returns a layer, and drawing callbacks are void.
+ * MENU_FINISH_NOT_READY permits a caller-driven retry with fresh evidence
+ * only within the same scheduler pass. If that pass lapses, resolve the
+ * pending copy independently; this API does not retry or recover it.
  * A failed pass that started or may have staged graphics work leaves a
  * terminal hold. No retry or reset; a new owner requires independent
  * proof of quiescence and resolution of every outstanding handoff. */

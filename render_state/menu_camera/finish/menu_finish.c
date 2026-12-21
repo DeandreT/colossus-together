@@ -131,9 +131,23 @@ static int copy_previous(MchState *handoff, const MenuFinishCallbacks *calls, ui
 static MenuFinishStatus run_frame(MenuFinishState *state, const MenuFinishCallbacks *calls,
                                   uint64_t frame_id, uint32_t camera, uint32_t fade_skipped)
 {
+    const int pending_copy = state->handoff.phase == MCH_PENDING_COPY;
+    if (!pending_copy && mcd_begin_frame(&state->decision, frame_id) != MCD_OK)
+        return MENU_FINISH_REFUSED;
+
     LateHudFrame frame = {0};
+    const int current = calls->current(calls->user, &frame);
+    if (pending_copy) {
+        /* The entry guard already checked the exact N+1 copy window. */
+        if (current == MENU_CURRENT_UNAVAILABLE && frame.frame_id == 0u &&
+            frame.identity_gen == 0u && frame.lifecycle_published == 0u)
+            return MENU_FINISH_NOT_READY;
+        if (mcd_begin_frame(&state->decision, frame_id) != MCD_OK)
+            return MENU_FINISH_REFUSED;
+    }
+
     MchSubmission candidate = {0}, actual = {0};
-    if (calls->current(calls->user, &frame) != 1 || frame.frame_id != frame_id ||
+    if (current != 1 || frame.frame_id != frame_id ||
         frame.identity_gen == 0u || frame.lifecycle_published > 1u) {
         return MENU_FINISH_BUILD_FAILED;
     }
@@ -179,9 +193,7 @@ MenuFinishStatus menu_finish_frame(MenuFinishState *state, uint64_t frame_id,
     }
 
     state->busy = PASS_ACTIVE;
-    MenuFinishStatus status = MENU_FINISH_REFUSED;
-    if (mcd_begin_frame(&state->decision, frame_id) == MCD_OK)
-        status = run_frame(state, calls, frame_id, camera, fade_skipped);
+    const MenuFinishStatus status = run_frame(state, calls, frame_id, camera, fade_skipped);
     state->busy = status != MENU_FINISH_OK && state->busy == PASS_WORK_STARTED
                       ? PASS_HELD : PASS_IDLE;
     return status;

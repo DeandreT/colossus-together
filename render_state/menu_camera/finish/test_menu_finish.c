@@ -303,6 +303,143 @@ static void expect_next_held(Fixture *f, const MenuFinishCallbacks *calls)
     assert(f->current_reads == reads && f->used == 0 && f->state.decision.frame_id == last_frame);
 }
 
+typedef struct {
+    uint32_t read;
+    int result;
+    const LateHudFrame *output;
+    const MenuFinishCallbacks *reenter;
+} CurrentReadFault;
+
+static CurrentReadFault current_fault;
+
+static int controlled_current(void *user, LateHudFrame *out)
+{
+    Fixture *f = user;
+    if (f->current_reads + 1u != current_fault.read) return current(user, out);
+    ++f->current_reads;
+    if (current_fault.reenter) {
+        const uint32_t reads = f->current_reads;
+        assert(menu_finish_frame(&f->state, f->evidence.frame_id, camera, 0, current_fault.reenter)
+               == MENU_FINISH_REFUSED);
+        assert(f->current_reads == reads);
+    }
+    if (current_fault.output) *out = *current_fault.output;
+    return current_fault.result;
+}
+
+static void refused_without_read(Fixture *f, const MenuFinishCallbacks *calls, uint64_t frame)
+{
+    const uint32_t reads = f->current_reads;
+    assert(f->used == 0 && run(f, calls, frame, 0) == MENU_FINISH_REFUSED);
+    assert(f->used == 0 && f->current_reads == reads);
+}
+
+static void pending_copy_read_retry(void)
+{
+    Fixture f;
+    MenuFinishCallbacks calls = setup(&f);
+    assert(run(&f, &calls, 1, 0) == MENU_FINISH_OK);
+    TRACE(&f, SPLIT_EVENTS, LATE, SUBMIT);
+    calls.current = controlled_current;
+    f.evidence.pause_flags = 1;
+    const uint32_t reads = f.current_reads;
+    const uint64_t seq = f.evidence.evidence_seq;
+    const uint64_t generation = f.state.decision.max_identity_gen;
+    current_fault = (CurrentReadFault){reads + 1u, MENU_CURRENT_UNAVAILABLE, NULL, &calls};
+    assert(run(&f, &calls, 2, 0) == MENU_FINISH_NOT_READY);
+    assert(f.current_reads == reads + 1u && f.used == 0 && f.evidence.evidence_seq == seq);
+    assert(f.state.decision.frame_id == 1 && f.state.decision.phase == MCD_PHASE_PRESENTABLE &&
+           f.state.handoff.phase == MCH_PENDING_COPY && f.state.handoff.record.submission_id == 101);
+    assert(f.state.decision.max_identity_gen == generation);
+    refused_without_read(&f, &calls, 3);
+    refused_without_read(&f, &calls, 1);
+
+    ++f.evidence.identity_gen;
+    assert(run(&f, &calls, 2, 0) == MENU_FINISH_OK);
+    TRACE(&f, SHADOW_DRAIN, RESTORE, DRAW_FULL, LATE, OUTER, PROOF, COPY, SUBMIT);
+    assert(f.state.decision.max_identity_gen == generation + 1u &&
+           f.state.handoff.phase == MCH_PENDING_COPY && f.state.handoff.record.submission_id == 102);
+    refused_without_read(&f, &calls, 2);
+
+    f.evidence.identity_gen = generation;
+    assert(run(&f, &calls, 3, 0) == MENU_FINISH_BUILD_FAILED && f.used == 0);
+    assert(f.state.decision.max_identity_gen == generation + 1u);
+    refused_without_read(&f, &calls, 3);
+}
+
+static void pending_copy_read_failures(void)
+{
+    const LateHudFrame frame_only = {.frame_id = 2};
+    const LateHudFrame identity_only = {.identity_gen = 21};
+    const LateHudFrame publication_only = {.lifecycle_published = 1};
+    const LateHudFrame complete = {2, 21, 1};
+    const struct { int result; const LateHudFrame *output; } failures[] = {
+        {0, NULL}, {0, &identity_only}, {0, &complete},
+        {MENU_CURRENT_UNAVAILABLE, &frame_only},
+        {MENU_CURRENT_UNAVAILABLE, &identity_only},
+        {MENU_CURRENT_UNAVAILABLE, &publication_only},
+        {MENU_CURRENT_UNAVAILABLE, &complete},
+        {1, NULL}
+    };
+    for (size_t i = 0; i < sizeof failures / sizeof failures[0]; ++i) {
+        Fixture f;
+        MenuFinishCallbacks calls = setup(&f);
+        assert(run(&f, &calls, 1, 0) == MENU_FINISH_OK);
+        TRACE(&f, SPLIT_EVENTS, LATE, SUBMIT);
+        calls.current = controlled_current;
+        ++f.evidence.identity_gen;
+        current_fault = (CurrentReadFault){f.current_reads + 1u, failures[i].result,
+                                         failures[i].output, NULL};
+        assert(run(&f, &calls, 2, 0) == MENU_FINISH_BUILD_FAILED && f.used == 0);
+        assert(f.state.decision.frame_id == 2 && f.state.handoff.phase == MCH_PENDING_COPY &&
+               f.state.handoff.record.submission_id == 101);
+        refused_without_read(&f, &calls, 2);
+        refused_without_read(&f, &calls, 3);
+    }
+}
+
+static void empty_copy_read_failures(void)
+{
+    const int failures[] = {0, MENU_CURRENT_UNAVAILABLE};
+    for (size_t i = 0; i < sizeof failures / sizeof failures[0]; ++i) {
+        Fixture f;
+        MenuFinishCallbacks calls = setup(&f);
+        calls.decision.read_evidence = NULL;
+        assert(run(&f, &calls, 1, 0) == MENU_FINISH_BUILD_FAILED && f.used == 0);
+        assert(f.state.decision.frame_id == 1 && f.state.handoff.phase == MCH_EMPTY);
+        calls.decision.read_evidence = read_evidence;
+        calls.current = controlled_current;
+        current_fault = (CurrentReadFault){f.current_reads + 1u, failures[i], NULL, NULL};
+        assert(run(&f, &calls, 2, 0) == MENU_FINISH_BUILD_FAILED && f.used == 0);
+        refused_without_read(&f, &calls, 2);
+        assert(run(&f, &calls, 3, 0) == MENU_FINISH_OK);
+        TRACE(&f, SPLIT_EVENTS, LATE, SUBMIT);
+    }
+}
+
+static void later_unavailable_reads(void)
+{
+    Fixture f;
+    MenuFinishCallbacks calls = setup(&f);
+    f.evidence.pause_flags = 1;
+    assert(run(&f, &calls, 1, 0) == MENU_FINISH_OK);
+    TRACE(&f, DRAW_FULL, LATE, OUTER, SUBMIT);
+    calls.current = controlled_current;
+    current_fault = (CurrentReadFault){f.current_reads + 2u, MENU_CURRENT_UNAVAILABLE, NULL, NULL};
+    assert(run(&f, &calls, 2, 0) == MENU_FINISH_BUILD_FAILED && f.used == 0);
+    assert(f.state.decision.frame_id == 2 && f.state.decision.phase == MCD_PHASE_FAILED &&
+           f.state.handoff.phase == MCH_PENDING_COPY);
+    refused_without_read(&f, &calls, 2);
+    refused_without_read(&f, &calls, 3);
+
+    calls = setup(&f);
+    calls.current = controlled_current;
+    current_fault = (CurrentReadFault){3, MENU_CURRENT_UNAVAILABLE, NULL, NULL};
+    assert(run(&f, &calls, 1, 0) == MENU_FINISH_BUILD_FAILED);
+    TRACE(&f, DRAW_0);
+    expect_next_held(&f, &calls);
+}
+
 static void ordinary(void)
 {
     Fixture f;
@@ -686,6 +823,10 @@ int main(int argc, char **argv)
     if (argc == 2) {
         oracle_cases();
     } else {
+        pending_copy_read_retry();
+        pending_copy_read_failures();
+        empty_copy_read_failures();
+        later_unavailable_reads();
         ordinary();
         restoration();
         refused_finishes();
@@ -697,6 +838,10 @@ int main(int argc, char **argv)
     return 0;
 #else
     /* Keep the test translation unit buildable when there is no low mapping. */
+    (void)pending_copy_read_retry;
+    (void)pending_copy_read_failures;
+    (void)empty_copy_read_failures;
+    (void)later_unavailable_reads;
     (void)ordinary;
     (void)restoration;
     (void)refused_finishes;

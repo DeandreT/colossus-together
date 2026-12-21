@@ -45,8 +45,16 @@ qualified for the current publication state. A missing or failed adapter
 refuses the operation; fresh identity and clean banks are rechecked before
 drawing. The caller never changes lifecycle publication to enable restoration.
 Top-level callbacks confirm success with `1`, except `submit`, which returns
-an outcome enum. Nested decision and HUD callbacks keep their own contracts,
-including zero for a successful decision drain or restore.
+an outcome enum. `current()` returns `0` for failure, including known
+ineligibility. It may return `MENU_CURRENT_UNAVAILABLE` when it obtained no
+evidence and left the zero-initialized output untouched. Only on the first
+read of the exact next pass with a pending copy does that return
+`MENU_FINISH_NOT_READY` without entering the frame. The caller may retry with
+fresh evidence within that same scheduler pass; no state inspection or
+automatic retry is needed. If the pass lapses, resolve the pending copy
+independently. Empty handoffs, partial evidence and later read failures keep
+the normal frame fence and holds. Nested decision and HUD callbacks keep
+their own contracts, including zero for a successful decision drain or restore.
 
 The synthetic tests link the decision, handoff and late HUD. This caller has
 no runtime wiring and does not establish a native finish, dirty restore,
