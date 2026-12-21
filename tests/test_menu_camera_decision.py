@@ -234,6 +234,7 @@ def test_menu_camera_freestanding_ee(tmp_path):
     ], bank_imports
     defined = subprocess.check_output([nm, "-g", "--defined-only", str(combined)], text=True)
     symbols = {line.split()[-1] for line in defined.splitlines() if line.strip()}
+    assert "mch_split_draw_copy_clear" in symbols
     assert ("menu_finish_slots_begin_checked_hud" in symbols) == (
         "vh_slots_begin_checked_hud" in symbols
     )

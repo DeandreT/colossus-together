@@ -81,7 +81,7 @@ static void start_frame(Build *build, uint64_t id)
     assert(build_mode(build) == MCH_BUILD_UNKNOWN);
 }
 
-static void draw_frame(Build *build, MchBuildMode expected)
+static void consume_frame(Build *build, MchBuildMode expected)
 {
     const McdCallbacks callbacks = {build, read_evidence, drain, restore};
     const McdEvidence *ev = &build->evidence;
@@ -93,6 +93,12 @@ static void draw_frame(Build *build, MchBuildMode expected)
     assert(action == (expected == MCH_BUILD_SPLIT ? MCD_RENDER_SPLIT
                                                  : MCD_RENDER_FULLSCREEN_ORIGINAL));
     assert(build_mode(build) == expected);
+}
+
+static void draw_frame(Build *build, MchBuildMode expected)
+{
+    const McdEvidence *ev = &build->evidence;
+    consume_frame(build, expected);
     assert(mcd_finish_render(&build->decision, ev->frame_id, ev->identity_gen, 1) == MCD_OK);
     assert(build_mode(build) == expected);
 }
@@ -364,6 +370,117 @@ static void acknowledgments_and_bypass(void)
     expect_copy(&state, &next);
 }
 
+static int copy_clear(const MchState *state, const Build *build, const MchSubmission *prior)
+{
+    const McdEvidence *ev = &build->evidence;
+    return mch_split_draw_copy_clear(state, &build->decision, ev->frame_id,
+                                     ev->lifecycle_published, ev->identity_gen, prior);
+}
+
+static void copy_clear_initial_and_unsubmitted(void)
+{
+    Build build;
+    MchState state = {0};
+    const MchSubmission absent = {0};
+    init_build(&build);
+    start_frame(&build, 1);
+    assert(!copy_clear(&state, &build, NULL)); /* No consumed decision. */
+    consume_frame(&build, MCH_BUILD_SPLIT);
+    assert(!copy_clear(&state, &build, &absent));
+    assert(mcd_finish_render(&build.decision, 1, build.evidence.identity_gen, 1) == MCD_OK);
+    init_build(&build);
+    start_frame(&build, 5); /* Initial quiescence does not require frame 1. */
+    consume_frame(&build, MCH_BUILD_SPLIT);
+    assert(copy_clear(&state, &build, NULL));
+    assert(mcd_finish_render(&build.decision, 5, build.evidence.identity_gen, 1) == MCD_OK);
+    assert(!copy_clear(&state, &build, NULL));
+
+    MchSubmission attempt = frame_for(&build, 100, 41);
+    assert(reserve(&state, &build, &attempt) == MCH_OK);
+    assert(mch_ack_submission(&state, &attempt, MCH_PROVED_NOT_SUBMITTED) == MCH_OK);
+    start_frame(&build, 6);
+    consume_frame(&build, MCH_BUILD_SPLIT);
+    assert(state.phase == MCH_EMPTY && state.last_attempt_id == attempt.submission_id);
+    assert(!copy_clear(&state, &build, NULL) && !copy_clear(&state, &build, &attempt));
+
+    init_build(&build);
+    start_frame(&build, UINT64_MAX);
+    consume_frame(&build, MCH_BUILD_SPLIT);
+    assert(!copy_clear(&(MchState){0}, &build, NULL));
+}
+
+static void copy_clear_after_ack(MchBuildMode previous)
+{
+    Build build;
+    MchState state = {0};
+    init_build(&build);
+    start_frame(&build, 1);
+    if (previous == MCH_BUILD_SKIPPED) {
+        const McdCallbacks callbacks = {&build, read_evidence, drain, restore};
+        build.evidence.flags |= MCD_EV_FADE_SKIPPED;
+        assert(mcd_prepare_render(&build.decision, 1, camera, &callbacks) == MCD_ERR_RENDER_SKIPPED);
+    } else {
+        build.evidence.pause_flags = previous == MCH_BUILD_FULLSCREEN;
+        build.verified_bank_mask = 3;
+        draw_frame(&build, previous);
+    }
+    const MchSubmission prior = frame_for(&build, 100, 41);
+    assert(prior.build == previous);
+    submit(&state, &build, &prior);
+
+    start_frame(&build, 2);
+    build.evidence.pause_flags = 0;
+    ++build.evidence.identity_gen; /* Genuine current identity turnover. */
+    consume_frame(&build, MCH_BUILD_SPLIT);
+    assert(!copy_clear(&state, &build, &prior));
+    MchSubmission issued;
+    const MchCopyProof proof = proof_for(&prior, 501);
+    assert(mch_begin_copy(&state, &proof, &issued) == MCH_OK);
+    assert(!copy_clear(&state, &build, &prior));
+    assert(mch_ack_copy(&state, 2, &proof.retained, 0) == MCH_UNPROVEN);
+    assert(!copy_clear(&state, &build, &prior));
+    assert(mch_ack_copy(&state, 2, &proof.retained, 1) == MCH_OK);
+
+    assert(copy_clear(&state, &build, &prior));
+    assert(!copy_clear(&state, &build, NULL) && !copy_clear(&state, &build, &state.record));
+    MchSubmission wrong[] = {prior, prior, prior, prior, prior, prior, prior, prior};
+    ++wrong[0].frame_id;
+    ++wrong[1].identity_gen;
+    ++wrong[2].submission_id;
+    wrong[3].build = MCH_BUILD_UNKNOWN;
+    ++wrong[4].copy.layout_id;
+    ++wrong[5].copy.source_id;
+    ++wrong[6].copy.source_generation;
+    wrong[7].copy.mode = wrong[7].copy.mode == MCD_MODE_SPLIT ? MCD_MODE_FULLSCREEN : MCD_MODE_SPLIT;
+    for (unsigned i = 0; i < sizeof wrong / sizeof *wrong; ++i)
+        assert(!copy_clear(&state, &build, &wrong[i]));
+
+    const uint64_t identity = build.evidence.identity_gen;
+    assert(!mch_split_draw_copy_clear(&state, &build.decision, 0, 1, identity, &prior));
+    assert(!mch_split_draw_copy_clear(&state, &build.decision, 3, 1, identity, &prior));
+    assert(!mch_split_draw_copy_clear(&state, &build.decision, 2, 1, identity - 1, &prior));
+    assert(!mch_split_draw_copy_clear(&state, &build.decision, 2, 0, identity, &prior));
+    Build regressed;
+    init_build(&regressed);
+    regressed.evidence.identity_gen = prior.identity_gen - 1;
+    start_frame(&regressed, 2);
+    consume_frame(&regressed, MCH_BUILD_SPLIT);
+    assert(!copy_clear(&state, &regressed, &prior));
+    assert(copy_clear(&state, &build, &prior)); /* Reads and failed queries did not consume it. */
+    assert(mcd_finish_render(&build.decision, 2, identity, 1) == MCD_OK);
+    assert(!copy_clear(&state, &build, &prior));
+    start_frame(&build, 3);
+    consume_frame(&build, MCH_BUILD_SPLIT);
+    assert(!copy_clear(&state, &build, &prior)); /* A cleared record is not a rolling grant. */
+    assert(mcd_finish_render(&build.decision, 3, identity, 1) == MCD_OK);
+    const MchSubmission denied = frame_for(&build, 101, 41);
+    assert(reserve(&state, &build, &denied) == MCH_OK);
+    assert(mch_ack_submission(&state, &denied, MCH_PROVED_NOT_SUBMITTED) == MCH_OK);
+    start_frame(&build, 4);
+    consume_frame(&build, MCH_BUILD_SPLIT);
+    assert(!copy_clear(&state, &build, &denied));
+}
+
 int main(void)
 {
     pause_and_resume();
@@ -372,5 +489,9 @@ int main(void)
     same_address_reuse();
     republish_before_reserve();
     acknowledgments_and_bypass();
+    copy_clear_initial_and_unsubmitted();
+    copy_clear_after_ack(MCH_BUILD_SPLIT);
+    copy_clear_after_ack(MCH_BUILD_FULLSCREEN);
+    copy_clear_after_ack(MCH_BUILD_SKIPPED);
     return 0;
 }

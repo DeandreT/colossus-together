@@ -22,14 +22,13 @@ static int reuse_draw(void *user, const LateHudFrame *frame, uint32_t incoming,
 {
     DisplayReuse *r = user;
     Fixture *f = &r->finish;
-    const MchState *handoff = &f->state.handoff;
-    if (f->submitted.frame_id) {
-        /* The ordinary route reaches draw before ACK. Do not issue a write. */
-        if (handoff->phase != MCH_EMPTY) return 0;
-        assert(!handoff->issued_lease_id &&
-               handoff->record.submission_id == f->submitted.submission_id &&
-               r->copied_frame == f->submitted.frame_id &&
-               r->copied_layout_id == f->submitted.copy.layout_id &&
+    const MchSubmission *prior = f->submitted.frame_id ? &r->retained.submitted : NULL;
+    if (!mch_split_draw_copy_clear(&f->state.handoff, &f->state.decision,
+                                   frame->frame_id, frame->lifecycle_published,
+                                   frame->identity_gen, prior)) return 0;
+    if (prior) {
+        assert(r->copied_frame == prior->frame_id &&
+               r->copied_layout_id == prior->copy.layout_id &&
                r->copied_frame + 1 == frame->frame_id &&
                r->prior_reads == REUSE_DISPLAY);
         if (view == 0) r->scanout = REUSE_DISPLAY - r->scanout;
@@ -118,6 +117,10 @@ static uint32_t reuse_copy(void *user, const MchSubmission *prior, const MchSour
     DisplayReuse *r = user;
     const MchState *handoff = &r->finish.state.handoff;
     assert(handoff->phase == MCH_AWAIT_COPY && handoff->issued_lease_id == lease->lease_id);
+    const McdEvidence *ev = &r->finish.evidence;
+    assert(!mch_split_draw_copy_clear(handoff, &r->finish.state.decision,
+                                     ev->frame_id, ev->lifecycle_published,
+                                     ev->identity_gen, &r->retained.submitted));
     assert(prior->submission_id == r->finish.submitted.submission_id && !r->prior_reads);
     const unsigned destination = r->observed_destination;
     const CopyFullDestination observed = {
