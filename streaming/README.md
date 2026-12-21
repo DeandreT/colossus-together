@@ -195,6 +195,25 @@ Keep external authority and separate fresh tile checks. This helper does not
 reserve or issue slots, reconcile work, budget memory, protect in-flight work
 or authorize release. No native path enables it.
 
+For either checked tile route, keep that whole-plan veto and also call
+`su_queue_check_tile` from `sp_admit_tile`. Pass the actual borrowed tile and
+iteration and `last_returned` supplied by the provider. The latter is zero
+on the first tile of each dispatch, then the global verified return sequence
+in that provider lifetime, not a tile count. Independently attest a fresh
+320-slot partition and nonreused epoch for each prepared tile, distinct from
+whole-plan and earlier tile epochs. Pass the independently current epoch (zero
+on revocation), the caller's nonzero lifetime identifier, and disjoint stable
+evidence with a copy of the exact tile and matching lifetime, iteration and
+last returned sequence. Discard all evidence on reset or storage reuse.
+
+Charge twice the tile's coordinate count plus explicit upper bounds for
+deferred prior work, churn, evictions, unmaterialized demand and other
+producers through the end of the batch. Unknown bounds veto; a zero bound
+must be proved. Do not credit recycling. Return 0 unless the result fits
+and the caller independently has current authority. A fit only removes
+the numeric veto; it says nothing about reservation, in-flight protection,
+whole-plan sufficiency, issue, reconciliation, memory rights or reuse.
+
 Still required for live integration:
 
 1. Verified map/descriptor adapters, actor generation and position snapshots,

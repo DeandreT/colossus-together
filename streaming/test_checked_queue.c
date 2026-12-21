@@ -8,25 +8,40 @@
 _Static_assert(_Generic(&su_queue_admit_plan, sp_admit_plan: 1, default: 0),
                "direct checked-plan callback");
 
+enum TileCase {
+    TILE_FIT, TILE_LOW, TILE_CHURN, TILE_STALE, TILE_REVOKED, TILE_MISSING, TILE_NO_RESERVES,
+    TILE_DUPLICATE, TILE_OVERFLOW, TILE_WRONG_LIFETIME, TILE_WRONG_ITERATION,
+    TILE_WRONG_RETURN, TILE_CHANGED, TILE_ALIASED, PLAN_REVOKED
+};
+
 typedef struct {
     su_queue_admission proof;
     su_queue_snapshot snapshot;
     su_queue_reserves reserves;
     uint16_t ids[SU_QUEUE_SLOTS];
     unsigned gates;
+    enum TileCase tile_case;
+    unsigned change_at;
+    uint32_t previous_epoch;
+    su_queue_result last_result;
 } QueueFixture;
 
-static void freeze_queue(QueueFixture *q, uint32_t free_count, uint32_t worker_count)
+static su_queue_snapshot partition(uint16_t *ids, uint32_t free_count, uint32_t worker_count)
 {
     static uint32_t next_epoch;
     for (uint32_t i = 0; i < SU_QUEUE_SLOTS; ++i)
-        q->ids[i] = (uint16_t)(37u * i % SU_QUEUE_SLOTS);
-    q->snapshot = (su_queue_snapshot){
-        ++next_epoch, SU_QUEUE_EXACT, {q->ids, free_count},
-        {q->ids + free_count, SU_QUEUE_SLOTS - free_count - worker_count},
-        {q->ids + SU_QUEUE_SLOTS - 1, worker_count},
+        ids[i] = (uint16_t)(37u * i % SU_QUEUE_SLOTS);
+    return (su_queue_snapshot){
+        ++next_epoch, SU_QUEUE_EXACT, {ids, free_count},
+        {ids + free_count, SU_QUEUE_SLOTS - free_count - worker_count},
+        {ids + SU_QUEUE_SLOTS - 1, worker_count},
     };
-    q->proof = (su_queue_admission){&q->snapshot, &q->reserves, p.iteration, next_epoch};
+}
+
+static void freeze_queue(QueueFixture *q, uint32_t free_count, uint32_t worker_count)
+{
+    q->snapshot = partition(q->ids, free_count, worker_count);
+    q->proof = (su_queue_admission){&q->snapshot, &q->reserves, p.iteration, q->snapshot.epoch};
 }
 
 static int check_plan(void *user, const su_output *plan, uint32_t iteration,
@@ -40,20 +55,53 @@ static int check_plan(void *user, const su_output *plan, uint32_t iteration,
 static int check_tile(void *user, const su_tile *tile, uint32_t iteration, uint32_t last)
 {
     QueueFixture *q = user;
+    const uint32_t lifetime = 42; /* Synthetic identity of this provider setup. */
+    const uint32_t returned = q->gates ? decision.base_batches + q->gates : 0;
+    const enum TileCase test = q->gates == q->change_at ? q->tile_case : TILE_FIT;
+    ++q->gates;
     assert(tile == &p.tile && tile->count && decision.calls == 1);
-    assert(iteration == decision.iteration && last == q->gates++);
+    assert(iteration == decision.iteration && last == returned && p.batch_sequence == batch_calls);
     assert(!p.scope_active && !p.active_batch);
-    /* Synthetic authority expires after the first verified batch if requested. */
-    return q->proof.frozen_epoch == q->snapshot.epoch;
-}
-
-static QueueFixture *expiring_queue;
-
-static uint32_t queue_batch(const sp_batch_args *args)
-{
-    const uint32_t result = verified_batch(args);
-    if (expiring_queue) expiring_queue->proof.frozen_epoch = 0;
-    return result;
+    if (test == PLAN_REVOKED) {
+        /* This callback sees the first verified return before the second dispatch. */
+        assert(q->gates == 2 && last == decision.base_batches + 1);
+        q->proof.frozen_epoch = 0;
+    }
+    const su_queue_status plan_status =
+        su_queue_check(&decision.approved, iteration, 60, 60, &q->proof).status;
+    assert(plan_status == (test == PLAN_REVOKED ? SU_QUEUE_UNKNOWN : SU_QUEUE_FITS_SNAPSHOT));
+    const uint32_t bound = 2u * tile->count + 15u;
+    uint16_t ids[SU_QUEUE_SLOTS];
+    su_queue_snapshot snapshot = partition(ids, bound - (test == TILE_LOW), 1);
+    const uint32_t epoch = snapshot.epoch;
+    assert(epoch > q->snapshot.epoch && epoch > q->previous_epoch);
+    su_tile copy = *tile;
+    su_queue_tile_reserves reserves = {1, 2, 3, 4, 5};
+    su_queue_tile_evidence evidence = {&copy, &snapshot, &reserves, lifetime, iteration, returned};
+    switch (test) {
+    case TILE_CHURN: ++reserves.churn; break;
+    case TILE_STALE:
+        snapshot.epoch = q->previous_epoch ? q->previous_epoch : q->snapshot.epoch;
+        break;
+    case TILE_NO_RESERVES: evidence.reserves = NULL; break;
+    case TILE_DUPLICATE: ids[319] = ids[snapshot.free_slots.count]; break;
+    case TILE_OVERFLOW: reserves.other_producers = UINT32_MAX; break;
+    case TILE_WRONG_LIFETIME: ++evidence.lifetime; break;
+    case TILE_WRONG_ITERATION: ++evidence.iteration; break;
+    case TILE_WRONG_RETURN: evidence.last_returned = q->gates > 1 ? q->gates - 1 : 1; break;
+    case TILE_CHANGED: ++copy.coords[0].x; break;
+    case TILE_ALIASED: evidence.tile = tile; break;
+    default: break;
+    }
+    q->previous_epoch = epoch;
+    const uint32_t current_epoch = test == TILE_REVOKED ? 0 : epoch;
+    q->last_result = su_queue_check_tile(tile, lifetime, iteration, last, current_epoch,
+                                        test == TILE_MISSING ? NULL : &evidence);
+    if (test == TILE_FIT || test == TILE_LOW || test == TILE_CHURN || test == PLAN_REVOKED)
+        assert(q->last_result.bound_known &&
+               q->last_result.upper_slots == bound + (test == TILE_CHURN));
+    if (test == TILE_REVOKED) assert(!q->last_result.bound_known);
+    return plan_status == SU_QUEUE_FITS_SNAPSHOT && q->last_result.status == SU_QUEUE_FITS_SNAPSHOT;
 }
 
 static void submit_tiles(int fallback, const sp_batch_args *args, QueueFixture *q)
@@ -62,19 +110,18 @@ static void submit_tiles(int fallback, const sp_batch_args *args, QueueFixture *
     else sp_submit_checked_tiles(&p, args, check_plan, check_tile, q);
 }
 
-enum QueueCase { FIT, SHORT, DUPLICATE, NO_RESERVE, OVERFLOW, OLD_EPOCH, OLD_ITERATION, EXPIRES };
+enum QueueCase { FIT, SHORT, DUPLICATE, NO_RESERVE, OVERFLOW, OLD_EPOCH, OLD_ITERATION };
 
 static void checked_tiles(int fallback, enum QueueCase test)
 {
     static const su_queue_status expected[] = {
         SU_QUEUE_FITS_SNAPSHOT, SU_QUEUE_BOUND_EXCEEDS_FREE, SU_QUEUE_INVALID,
         SU_QUEUE_UNKNOWN, SU_QUEUE_INVALID, SU_QUEUE_UNKNOWN, SU_QUEUE_UNKNOWN,
-        SU_QUEUE_FITS_SNAPSHOT,
     };
     QueueFixture q = {.reserves = {5, 3}};
     sp_config config = setup();
     const sp_batch_args args = explicit_square();
-    config.batch = queue_batch;
+    config.batch = verified_batch;
     assert(sp_init(&p, &config));
     position(P2 + 0xa0, 31.2f, 31.2f);
     sp_begin(&p);
@@ -86,9 +133,7 @@ static void checked_tiles(int fallback, enum QueueCase test)
     if (test == OLD_EPOCH) --q.proof.frozen_epoch;
     if (test == OLD_ITERATION) ++q.proof.iteration;
     const su_queue_admission original = q.proof;
-    expiring_queue = test == EXPIRES ? &q : NULL;
     submit_tiles(fallback, &args, &q);
-    expiring_queue = NULL;
     assert(decision.calls == 1 && decision.approved.desired_count == 47);
     const su_queue_result result = su_queue_check(&decision.approved, 1, 60, 60, &original);
     assert(result.status == expected[test]);
@@ -101,13 +146,9 @@ static void checked_tiles(int fallback, enum QueueCase test)
         return;
     }
 
-    const unsigned prefix = test == EXPIRES;
-    const sp_admission_state hold = prefix ? SP_ADMISSION_PARTIAL : SP_ADMISSION_DENIED;
+    const sp_admission_state hold = SP_ADMISSION_DENIED;
     assert(!p.submitted && p.admission_denied == hold);
-    assert(batch_calls == prefix && q.gates == 2 * prefix);
-    assert(prefix ? decision.seen > 0 && decision.seen < 47 : !decision.seen);
-    if (prefix)
-        assert(su_queue_check(&decision.approved, 1, 60, 60, &q.proof).status == SU_QUEUE_UNKNOWN);
+    assert(!batch_calls && !q.gates && !decision.seen);
     position(P2 + 0xa0, 30.2f, 30.2f);
     sp_refresh_keep(&p);
     assert(p.admission_denied == hold && sp_keep_record(&p, UINT32_MAX) == 1);
@@ -120,11 +161,80 @@ static void checked_tiles(int fallback, enum QueueCase test)
     sp_submit(&p, &args);
     sp_fallback(&p);
     assert(p.fault == SP_OK && p.admission_denied == hold && !p.submitted);
-    assert(batch_calls == prefix && q.gates == 2 * prefix && decision.calls == 1);
-    if (prefix) {
-        sp_begin(&p); /* No reconciliation receipt: even begin cannot clear the hold. */
-        assert(p.iteration == 1 && p.admission_denied == SP_ADMISSION_PARTIAL);
+    assert(!batch_calls && !q.gates && decision.calls == 1);
+}
+
+static void fresh_tile_gate(int fallback, enum TileCase test, unsigned at)
+{
+    QueueFixture q = {.reserves = {5, 3}};
+    sp_config config = setup();
+    const sp_batch_args args = explicit_square();
+    config.batch = verified_batch;
+    assert(sp_init(&p, &config));
+    position(P2 + 0xa0, 31.2f, 31.2f);
+    sp_begin(&p);
+    expected_decision(47, 1);
+    freeze_queue(&q, 102, 1);
+    submit_tiles(fallback, &args, &q);
+    assert(p.submitted && batch_calls == 4 && submitted_cells == 47 && q.gates == 4);
+
+    sp_begin(&p);
+    assert(p.iteration == 2 && p.batch_sequence == 4 && p.fault == SP_OK);
+    expected_decision(47, 1);
+    freeze_queue(&q, 102, 1);
+    q.gates = 0;
+    q.tile_case = test;
+    q.change_at = at;
+    submit_tiles(fallback, &args, &q);
+    assert(p.fault == SP_OK && !p.scope_active && !notices && decision.calls == 1);
+    if (test == TILE_FIT) {
+        assert(p.submitted && p.admission_denied == SP_ADMISSION_OPEN);
+        assert(q.gates == 4 && batch_calls == 8 && decision.seen == 47 && submitted_cells == 47);
+        return;
     }
+
+    const su_queue_status wanted =
+        test == PLAN_REVOKED ? SU_QUEUE_FITS_SNAPSHOT :
+        test == TILE_LOW || test == TILE_CHURN ? SU_QUEUE_BOUND_EXCEEDS_FREE :
+        test == TILE_DUPLICATE || test == TILE_OVERFLOW ? SU_QUEUE_INVALID : SU_QUEUE_UNKNOWN;
+    const sp_admission_state hold = at ? SP_ADMISSION_PARTIAL : SP_ADMISSION_DENIED;
+    assert(q.last_result.status == wanted && q.gates == at + 1);
+    assert(!p.submitted && p.admission_denied == hold &&
+           p.batch_sequence == 4 + at && batch_calls == 4 + at);
+    assert(at ? decision.seen > 0 && decision.seen < 47 : !decision.seen);
+    assert(submitted_cells == 47); /* The first iteration left the same cells queued. */
+    sp_refresh_keep(&p);
+    assert(sp_keep_record(&p, UINT32_MAX) == 1);
+    submit_tiles(!fallback, &args, &q);
+    sp_submit(&p, &args);
+    sp_fallback(&p);
+    assert(p.fault == SP_OK && p.admission_denied == hold && !p.submitted);
+    assert(batch_calls == 4 + at && q.gates == at + 1 && decision.calls == 1);
+    sp_begin(&p); /* No synthetic receipt: a partial hold cannot clear. */
+    assert(p.iteration == (at ? 2u : 3u));
+    assert(p.admission_denied == (at ? SP_ADMISSION_PARTIAL : SP_ADMISSION_OPEN));
+}
+
+static void failed_batch_stays_sticky(int fallback)
+{
+    QueueFixture q = {.reserves = {5, 3}};
+    sp_config config = setup();
+    const sp_batch_args args = explicit_square();
+    config.batch = verified_batch;
+    assert(sp_init(&p, &config));
+    position(P2 + 0xa0, 31.2f, 31.2f);
+    sp_begin(&p);
+    expected_decision(47, 1);
+    freeze_queue(&q, 102, 1);
+    action = 3; /* Existing synthetic batch returns failure after possible issue. */
+    submit_tiles(fallback, &args, &q);
+    assert(p.fault == SP_BATCH && !p.submitted && q.gates == 1 && batch_calls == 1);
+    const uint32_t issued = submitted_cells;
+    sp_begin(&p);
+    submit_tiles(!fallback, &args, &q);
+    assert(p.fault == SP_BATCH && p.iteration == 1 && notices == 1);
+    assert(q.gates == 1 && batch_calls == 1 && submitted_cells == issued);
+    assert(sp_keep_record(&p, UINT32_MAX) == 1);
 }
 
 static int first_layer(uint32_t x, uint32_t z, uint32_t layer, uint32_t rx,
@@ -177,9 +287,17 @@ static void direct_plan(uint32_t desired, uint32_t free_count)
 
 int main(void)
 {
-    for (int fallback = 0; fallback <= 1; ++fallback)
-        for (enum QueueCase test = FIT; test <= EXPIRES; ++test)
+    for (int fallback = 0; fallback <= 1; ++fallback) {
+        for (enum QueueCase test = FIT; test <= OLD_ITERATION; ++test)
             checked_tiles(fallback, test);
+        fresh_tile_gate(fallback, TILE_FIT, 0);
+        for (enum TileCase test = TILE_LOW; test <= TILE_ALIASED; ++test) {
+            fresh_tile_gate(fallback, test, 0);
+            fresh_tile_gate(fallback, test, 1);
+        }
+        fresh_tile_gate(fallback, PLAN_REVOKED, 1);
+        failed_batch_stays_sticky(fallback);
+    }
     direct_plan(160, 320);
     direct_plan(161, 320);
     direct_plan(160, 319);

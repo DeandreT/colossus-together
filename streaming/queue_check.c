@@ -29,41 +29,27 @@ static int exact_partition(const su_queue_snapshot *snapshot)
            mark_slots(seen, &snapshot->in_flight);
 }
 
-su_queue_result su_queue_check(const su_output *plan, uint32_t iteration,
-                               uint32_t width, uint32_t height,
-                               const su_queue_admission *admission)
+static su_queue_result check_capacity(uint32_t slots, const uint32_t *bounds,
+                                      uint32_t bound_count,
+                                      const su_queue_snapshot *snapshot, uint32_t epoch)
 {
     su_queue_result result = {SU_QUEUE_INVALID, 0, 0};
-    uint32_t desired = 0;
-    if (!plan || !width || !height || width > SU_MAX_CELLS / height ||
-        plan->cell_count != width * height || plan->candidate_count > plan->cell_count ||
-        plan->desired_count > plan->candidate_count) return result;
-    for (uint32_t i = 0; i < plan->cell_count; ++i) {
-        if (plan->desired[i] == SU_NONE) continue;
-        if (plan->desired[i] > 1u) return result;
-        ++desired;
-    }
-    if (desired != plan->desired_count) return result;
-
-    const su_queue_reserves *reserves = admission ? admission->reserves : 0;
-    if (reserves) {
-        uint32_t slots = 2u * desired;
-        if (reserves->evictions > UINT32_MAX - slots) return result;
-        slots += reserves->evictions;
-        if (reserves->other_producers > UINT32_MAX - slots) return result;
-        result.upper_slots = slots + reserves->other_producers;
+    if (bounds) {
+        for (uint32_t i = 0; i < bound_count; ++i) {
+            if (bounds[i] > UINT32_MAX - slots) return result;
+            slots += bounds[i];
+        }
+        result.upper_slots = slots;
         result.bound_known = 1;
     }
 
     result.status = SU_QUEUE_UNKNOWN;
-    const su_queue_snapshot *snapshot = admission ? admission->snapshot : 0;
     if (!snapshot || snapshot->proof == SU_QUEUE_UNVERIFIED) return result;
     if (snapshot->proof != SU_QUEUE_EXACT || !snapshot->epoch) {
         result.status = SU_QUEUE_INVALID;
         return result;
     }
-    if (!iteration || iteration != admission->iteration ||
-        snapshot->epoch != admission->frozen_epoch) return result;
+    if (snapshot->epoch != epoch) return result;
     if (!exact_partition(snapshot)) {
         result.status = SU_QUEUE_INVALID;
     } else if (result.bound_known) {
@@ -73,8 +59,71 @@ su_queue_result su_queue_check(const su_output *plan, uint32_t iteration,
     return result;
 }
 
+su_queue_result su_queue_check(const su_output *plan, uint32_t iteration,
+                               uint32_t width, uint32_t height,
+                               const su_queue_admission *admission)
+{
+    const su_queue_result invalid = {SU_QUEUE_INVALID, 0, 0};
+    uint32_t desired = 0;
+    if (!plan || !width || !height || width > SU_MAX_CELLS / height ||
+        plan->cell_count != width * height || plan->candidate_count > plan->cell_count ||
+        plan->desired_count > plan->candidate_count) return invalid;
+    for (uint32_t i = 0; i < plan->cell_count; ++i) {
+        if (plan->desired[i] == SU_NONE) continue;
+        if (plan->desired[i] > 1u) return invalid;
+        ++desired;
+    }
+    if (desired != plan->desired_count) return invalid;
+
+    const su_queue_reserves *reserves = admission ? admission->reserves : 0;
+    uint32_t bounds[2];
+    if (reserves) {
+        bounds[0] = reserves->evictions;
+        bounds[1] = reserves->other_producers;
+    }
+    const uint32_t epoch = admission && iteration && iteration == admission->iteration
+        ? admission->frozen_epoch : 0;
+    return check_capacity(2u * desired, reserves ? bounds : 0, 2u,
+                          admission ? admission->snapshot : 0, epoch);
+}
+
 int su_queue_admit_plan(void *user, const su_output *plan, uint32_t iteration,
                         uint32_t width, uint32_t height)
 {
     return su_queue_check(plan, iteration, width, height, user).status == SU_QUEUE_FITS_SNAPSHOT;
+}
+
+static int same_prepared_tile(const su_tile *tile, const su_tile *copy)
+{
+    if (!copy || copy == tile || copy->count != tile->count ||
+        copy->x != tile->x || copy->z != tile->z ||
+        copy->width != tile->width || copy->height != tile->height) return 0;
+    for (uint32_t i = 0; i < tile->count; ++i)
+        if (copy->coords[i].x != tile->coords[i].x ||
+            copy->coords[i].z != tile->coords[i].z) return 0;
+    return 1;
+}
+
+su_queue_result su_queue_check_tile(const su_tile *tile, uint32_t lifetime,
+                                    uint32_t iteration, uint32_t last_returned,
+                                    uint32_t current_epoch, const su_queue_tile_evidence *evidence)
+{
+    if (!tile || !tile->count || tile->count > SU_TILE_SIDE * SU_TILE_SIDE)
+        return (su_queue_result){SU_QUEUE_INVALID, 0, 0};
+    if (!evidence || !lifetime || !iteration || !current_epoch ||
+        evidence->lifetime != lifetime || evidence->iteration != iteration ||
+        evidence->last_returned != last_returned || !same_prepared_tile(tile, evidence->tile))
+        return (su_queue_result){SU_QUEUE_UNKNOWN, 0, 0};
+
+    const su_queue_tile_reserves *reserves = evidence->reserves;
+    uint32_t bounds[5];
+    if (reserves) {
+        bounds[0] = reserves->deferred;
+        bounds[1] = reserves->churn;
+        bounds[2] = reserves->evictions;
+        bounds[3] = reserves->unmaterialized;
+        bounds[4] = reserves->other_producers;
+    }
+    return check_capacity(2u * tile->count, reserves ? bounds : 0, 5u,
+                          evidence->snapshot, current_epoch);
 }

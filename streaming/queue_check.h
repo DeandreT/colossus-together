@@ -62,4 +62,25 @@ su_queue_result su_queue_check(const su_output *, uint32_t iteration,
 int su_queue_admit_plan(void *user, const su_output *, uint32_t iteration,
                         uint32_t width, uint32_t height);
 
+typedef struct {
+    uint32_t deferred, churn, evictions, unmaterialized, other_producers;
+} su_queue_tile_reserves;
+
+typedef struct {
+    const su_tile *tile; /* Independent copy of the exact prepared tile. */
+    const su_queue_snapshot *snapshot;
+    const su_queue_tile_reserves *reserves; /* NULL if any additional bound is unknown. */
+    uint32_t lifetime, iteration, last_returned;
+} su_queue_tile_evidence;
+
+/* Call at sp_admit_tile with its borrowed tile, iteration and last_returned.
+ * The caller supplies the nonzero provider lifetime and independently current,
+ * nonreused epoch (zero if revoked). Borrow disjoint, stable evidence for this
+ * call only. Reserves bound all other additions until the batch ends, without
+ * credit for recycling. FITS_SNAPSHOT is only a numeric veto result; neither
+ * the required whole-plan check nor external authority is replaced. */
+su_queue_result su_queue_check_tile(const su_tile *, uint32_t lifetime,
+                                    uint32_t iteration, uint32_t last_returned,
+                                    uint32_t current_epoch, const su_queue_tile_evidence *);
+
 #endif
