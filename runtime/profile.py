@@ -15,7 +15,7 @@ copied, even when copying shared settings is disabled. Select a CRC as well to
 prepare one exact revision, with the PCSX2 CRC-only filename as fallback. The
 private pause key is added to the effective map without replacing alternatives.
 Main and selected game INIs accept ordered alternatives for supported
-Pad1/Pad2 digital and signed-axis bindings; other keys must be unique.
+Pad1/Pad2 digital and signed-axis bindings and recognized hotkeys.
 This is a profile preparer, not a mod installer or launcher.
 """
 
@@ -128,6 +128,7 @@ _SDL_AXIS = r"(?:Left|Right)(?:X|Y|Trigger)"
 _INLINE_SDL = re.compile(rf"SDL-[0-9]+/(?:{_SDL_BUTTONS}|[+-]{_SDL_AXIS})")
 _INLINE_SDL_MOTOR = re.compile(r"SDL-[0-9]+/(?:LargeMotor|SmallMotor|Haptic)")
 _KEYBOARD = r"Keyboard/[A-Za-z0-9_]+"
+_INLINE_HOTKEY_INPUT = re.compile(rf"{_KEYBOARD}|{_INLINE_SDL.pattern}")
 _PROFILE_BINDING = re.compile(
     rf"{_KEYBOARD}|Pointer-[0-9]+/(?:(?:Left|Right|Middle)Button|Button[0-9]+"
     rf"|(?:X|Y|WheelX|WheelY)[+-])|SDL-[0-9]+/(?:{_SDL_BUTTONS}|[ABXY]"
@@ -157,6 +158,47 @@ _COOP_STATE_SHORTCUTS = (
     for action in ("LoadStateFromSlot", "SaveStateToSlot")
     for slot in range(1, 11)
 )
+# PCSX2 v2.8.2 common and GS hotkey tables. Qt has no extra host hotkeys.
+_INLINE_HOTKEYS = frozenset(key.lower() for key in _COOP_STATE_SHORTCUTS) | {
+    "togglefullscreen",
+    "openpausemenu",
+    "openachievementslist",
+    "openleaderboardslist",
+    "togglepause",
+    "frameadvance",
+    "toggleframelimit",
+    "toggleturbo",
+    "holdturbo",
+    "toggleslowmotion",
+    "increasespeed",
+    "decreasespeed",
+    "shutdownvm",
+    "reloadpatches",
+    "swapmemcards",
+    "inputrectogglemode",
+    "previoussavestateslot",
+    "nextsavestateslot",
+    "mute",
+    "increasevolume",
+    "decreasevolume",
+    "togglemouselock",
+    "screenshot",
+    "togglevideocapture",
+    "gsdumpsingleframe",
+    "gsdumpmultiframe",
+    "togglesoftwarerendering",
+    "increaseupscalemultiplier",
+    "decreaseupscalemultiplier",
+    "toggleosd",
+    "cycleaspectratio",
+    "togglemipmapmode",
+    "cycleinterlacemode",
+    "cycletvshader",
+    "cycleblendingaccuracy",
+    "toggletexturedumping",
+    "toggletexturereplacements",
+    "reloadtexturereplacements",
+}
 _PAUSE_KEY = "Keyboard/Pause"
 _TOGGLE_PAUSE = ("hotkeys", "togglepause")
 _ACCOUNT_INI = "secrets.ini"
@@ -166,8 +208,8 @@ def _keyboard_binding(value):
     return all(re.fullmatch(_KEYBOARD, part.strip()) for part in value.split("&"))
 
 
-def _inline_ini(data):
-    """Keep strict scalar parsing; temporarily mark only extra pad assignments."""
+def _inline_ini(data, *, game_settings=False):
+    """Keep strict scalar parsing; mark only extra pad and hotkey assignments."""
     text = _ini_text(data)
     if "\x00" in text:
         raise ProfileError("Invalid source INI: NUL character")
@@ -181,11 +223,9 @@ def _inline_ini(data):
             continue
         left, separator, right = line.partition("=")
         key = _ini_name(left.strip(" \t"))
-        if (
-            not separator
-            or section not in ("pad1", "pad2")
-            or not _PAD_BINDING.fullmatch(key)
-        ):
+        is_pad = section in ("pad1", "pad2") and _PAD_BINDING.fullmatch(key)
+        is_hotkey = section == "hotkeys" and key in _INLINE_HOTKEYS
+        if not separator or not (is_pad or is_hotkey):
             continue
         slot = (section, key)
         if slot in seen:
@@ -206,17 +246,22 @@ def _inline_ini(data):
             if key in markers:
                 target = markers.pop(key)
                 if target[0] != section or target not in originals:
-                    raise ProfileError("Ambiguous inline pad binding list")
+                    raise ProfileError("Ambiguous inline binding list")
                 location, first = originals[target]
                 for binding in (first, value):
-                    if binding and (
-                        not binding.isprintable()
-                        or not (
-                            _INLINE_SDL.fullmatch(binding) or _keyboard_binding(binding)
+                    if section == "hotkeys" and not game_settings:
+                        supported = all(
+                            _INLINE_HOTKEY_INPUT.fullmatch(part.strip())
+                            for part in binding.split("&")
                         )
-                    ):
+                    else:
+                        supported = _keyboard_binding(binding) or (
+                            section != "hotkeys" and _INLINE_SDL.fullmatch(binding)
+                        )
+                    if binding and (not binding.isprintable() or not supported):
+                        kind = "hotkey" if section == "hotkeys" else "pad"
                         raise ProfileError(
-                            f"Unsupported inline pad binding: {section}/{target[1]}"
+                            f"Unsupported inline {kind} binding: {section}/{target[1]}"
                         )
                 alternatives.setdefault(location, []).append(value)
                 config.remove_option(header, key)
@@ -227,7 +272,7 @@ def _inline_ini(data):
             else:
                 originals[slot] = ((header, key), value)
     if markers:
-        raise ProfileError("Ambiguous inline pad binding list")
+        raise ProfileError("Ambiguous inline binding list")
     return config, alternatives
 
 
@@ -625,6 +670,22 @@ def _check_coop_bindings(controls, layers, *, hotkey_layers):
     _check_coop_shortcuts(pads["pad1"], pads["pad2"], hotkey_layers)
 
 
+def _set_main_pause(config, alternatives):
+    for (section, key), extra in alternatives.items():
+        if (_ini_name(section.strip(" \t")), _ini_name(key)) == _TOGGLE_PAUSE:
+            if config[section][key] != _PAUSE_KEY and _PAUSE_KEY not in extra:
+                extra.append(_PAUSE_KEY)
+            return
+
+    # Preserve the existing override for a single main binding.
+    for section in config.sections():
+        if _ini_name(section.strip(" \t")) == "hotkeys":
+            for key in list(config[section]):
+                if _ini_name(key) == "togglepause":
+                    config.remove_option(section, key)
+    _set(config, "Hotkeys", "TogglePause", _PAUSE_KEY)
+
+
 def _add_pause_alternative(data):
     """Insert one SimpleIni multikey without reserializing existing bindings."""
     body = data.removeprefix(BOM_UTF8)
@@ -861,13 +922,7 @@ def prepare_profile(
     _set(config, "EmuCore", "EnablePINE", "true")
     _set(config, "EmuCore", "PINESlot", str(pine_slot))
     _set(config, "EmuCore/GS", "Renderer", str(renderer))
-    # The base override also replaces copies in case-variant section names.
-    for section in config.sections():
-        if _ini_name(section.strip(" \t")) == "hotkeys":
-            for key in list(config[section]):
-                if _ini_name(key) == "togglepause":
-                    config.remove_option(section, key)
-    _set(config, "Hotkeys", "TogglePause", _PAUSE_KEY)
+    _set_main_pause(config, base_alternatives)
     if not copy_source_settings:
         # A fresh private v2.8.2 INI must pass the startup version check.
         _set(config, "UI", "SettingsVersion", "1")
@@ -927,7 +982,7 @@ def prepare_profile(
         for entry, active in _selected_game_files(
             game_dir, selected_serial, selected_crc
         ):
-            game, alternatives = _inline_ini(read(entry))
+            game, alternatives = _inline_ini(read(entry), game_settings=True)
             filename = _game_input_profile(game)
             if filename is not None and filename not in profiles:
                 data = read(input_dir / filename)

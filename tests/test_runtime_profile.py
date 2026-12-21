@@ -655,7 +655,7 @@ def test_inline_alternatives_do_not_allow_repeated_main_folder(source, tmp_path)
     assert not destination.exists()
 
 
-def pause_bindings(data):
+def pause_bindings(data, key="TogglePause"):
     """Read all generated SimpleIni alternatives, including an explicit blank."""
     entries = []
     hotkeys = False
@@ -664,10 +664,176 @@ def pause_bindings(data):
         if line.startswith("["):
             hotkeys = line[1:-1].strip().lower() == "hotkeys"
         elif hotkeys:
-            key, _, value = line.partition("=")
-            if key.strip().lower() == "togglepause":
+            setting, _, value = line.partition("=")
+            if setting.strip().lower() == key.lower():
                 entries.append(value.strip())
     return entries
+
+
+@pytest.mark.parametrize("layer", ["main", "game"])
+@pytest.mark.parametrize("already_has_pause", [False, True])
+def test_inline_hotkey_alternatives_keep_order_and_pause(
+    source, tmp_path, layer, already_has_pause
+):
+    name = "TEST-00001_AAAAAAAA.ini"
+    shortcut = ["Keyboard/F10", "Keyboard/F11"]
+    if layer == "main":
+        shortcut[1] = "SDL-1/+RightTrigger & Keyboard/F11"
+    pause = [
+        "Keyboard/F7",
+        "Keyboard/Pause" if already_has_pause else "",
+        "Keyboard/F8",
+    ]
+    alternates = "".join(f"TogglePause = {value}\n" for value in pause) + (
+        f"LoadStateFromSlot7 = {shortcut[0]}\nloadstatefromslot7 = {shortcut[1]}\n"
+    )
+    if layer == "main":
+        ini = source / "inis/PCSX2.ini"
+        ini.write_text(
+            ini.read_text().replace("TogglePause = Keyboard/Space\n", alternates)
+        )
+        relative = "inis/PCSX2.ini"
+    else:
+        relative = f"gamesettings/{name}"
+        (source / relative).write_text("[Hotkeys]\n" + alternates)
+    before = snapshot(source)
+    destination = tmp_path / "private"
+    options = {"selected_serial": "TEST-00001", "selected_crc": "AAAAAAAA"}
+    expected = prepare_profile(source, destination, dry_run=True, **options)
+    assert not destination.exists()
+    assert prepare_profile(source, destination, **options) == expected
+    written = snapshot(destination)
+    assert prepare_profile(source, destination, **options) == expected
+    assert snapshot(destination) == written
+    assert snapshot(source) == before
+    data = written[f"PCSX2/{relative}"]
+    if not already_has_pause:
+        pause.append("Keyboard/Pause")
+    assert pause_bindings(data) == pause
+    assert pause_bindings(data, "LoadStateFromSlot7") == shortcut
+
+    # The generated list can itself be read and prepared without adding Pause again.
+    reread = tmp_path / "reread"
+    prepare_profile(destination / "PCSX2", reread, **options)
+    data = (reread / "PCSX2" / relative).read_bytes()
+    assert pause_bindings(data) == pause
+    assert pause_bindings(data, "LoadStateFromSlot7") == shortcut
+
+
+@pytest.mark.parametrize(
+    ("check_coop", "key", "collision", "error"),
+    [
+        (
+            False,
+            "Mute",
+            "Keyboard/Shift & Keyboard/Pause",
+            "Keyboard/Pause conflicts with hotkeys/mute",
+        ),
+        (
+            True,
+            "LoadStateFromSlot7",
+            "Keyboard/J & Keyboard/K",
+            "Co-op shortcut chord overlap: Keyboard/K \\(pad1/cross\\) and "
+            "Keyboard/J \\(pad2/cross\\) complete Hotkeys/LoadStateFromSlot7",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("collision_layer", "override", "effective_collision"),
+    [
+        ("main", None, True),
+        ("game", None, True),
+        ("named", None, True),
+        ("main", "game_blank", False),
+        ("main", "game_list", False),
+        ("game", "named", False),
+        ("named", "inactive_named", False),
+    ],
+)
+def test_inline_hotkey_checks_use_every_effective_alternative(
+    source,
+    tmp_path,
+    check_coop,
+    key,
+    collision,
+    error,
+    collision_layer,
+    override,
+    effective_collision,
+):
+    def bindings(layer):
+        second = collision if layer == collision_layer else "Keyboard/F12"
+        return f"{key} = Keyboard/F11\n{key} = {second}\n"
+
+    main = source / "inis/PCSX2.ini"
+    main.write_text(
+        main.read_text().replace("[Hotkeys]\n", "[Hotkeys]\n" + bindings("main"))
+    )
+    pads = "[Pad2]\nType = DualShock2\nCross = Keyboard/J\n"
+    game = pads
+    if collision_layer == "game" or override == "game_list":
+        game += "[Hotkeys]\n" + bindings("game")
+    elif override == "game_blank":
+        game += f"[Hotkeys]\n{key} =\n"
+    if collision_layer == "named" or override == "named":
+        game += "[EmuCore]\nInputProfileName = Synthetic\n"
+        named = source / "inputprofiles/Synthetic.ini"
+        named.parent.mkdir()
+        owns = "false" if override == "inactive_named" else "true"
+        named.write_text(
+            f"[Pad]\nUseProfileHotkeyBindings = {owns}\n[Pad1]\nCross = Keyboard/K\n"
+            f"{pads}[Hotkeys]\n" + bindings("named")
+        )
+    (source / "gamesettings/SCUS-97472_C19A374E.ini").write_text(game)
+    before = snapshot(source)
+    destination = tmp_path / "absent" / "private"
+    options = _REVISION | {"check_coop_bindings": check_coop}
+    if effective_collision:
+        with pytest.raises(ProfileError, match=error):
+            prepare_profile(source, destination, **options)
+        assert not destination.parent.exists()
+    else:
+        default = prepare_profile(source, destination, dry_run=True, **_REVISION)
+        assert prepare_profile(source, destination, **options) == default
+    assert snapshot(source) == before
+
+
+@pytest.mark.parametrize("layer", ["main", "game"])
+@pytest.mark.parametrize(
+    "settings",
+    [
+        "UnknownAction = Keyboard/F7\nUnknownAction = Keyboard/F8\n",
+        "ResetVM = Keyboard/F7\nResetVM = ../../unapproved\n",
+        "ResetVM = Keyboard/F7\nResetVM = SDL-1/LargeMotor\n",
+        "ResetVM = Keyboard/F7\n[Hotkeys]\nResetVM = Keyboard/F8\n",
+        "ResetVM = Keyboard/F7\n  ResetVM = Keyboard/F8\n",
+        "TogglePause = Keyboard/Pause\nTogglePause = Keyboard/Pause\n",
+    ],
+)
+def test_inline_hotkey_alternatives_keep_validation_strict(
+    source, tmp_path, layer, settings
+):
+    if layer == "main":
+        ini = source / "inis/PCSX2.ini"
+        ini.write_text(ini.read_text().replace("[Hotkeys]\n", "[Hotkeys]\n" + settings))
+    else:
+        game = source / "gamesettings/SCUS-97472_C19A374E.ini"
+        game.write_text("[Hotkeys]\n" + settings)
+    destination = tmp_path / "absent" / "private"
+    with pytest.raises(ProfileError):
+        prepare_profile(source, destination, **_REVISION)
+    assert not destination.parent.exists()
+
+
+def test_inline_game_later_hotkey_alternative_keeps_keyboard_only_syntax(
+    source, tmp_path
+):
+    game = source / "gamesettings/SCUS-97472_C19A374E.ini"
+    game.write_text("[Hotkeys]\nResetVM = Keyboard/F7\nResetVM = SDL-1/FaceSouth\n")
+    destination = tmp_path / "absent" / "private"
+    with pytest.raises(ProfileError, match="Unsupported inline hotkey binding"):
+        prepare_profile(source, destination, **_REVISION)
+    assert not destination.parent.exists()
 
 
 @pytest.mark.parametrize(

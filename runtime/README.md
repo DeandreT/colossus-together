@@ -137,11 +137,17 @@ the main list for that key; an explicit blank also replaces it.
 
 Main and selected-game INIs can repeat supported Pad1/Pad2 control assignments.
 Each value is validated on its own and emitted in list order, including standard
-SDL button and signed-axis values. Repeats do not extend the inline value syntax
-or apply to motors, hotkeys, paths, or other setting keys. The helper adds one
-Pause alternative to the private copy when needed. Pause conflicts on any
-effective alternative of a registered pad or hotkey fail before writing;
-disconnected pads and disabled multitap slots are ignored. This check does not
+SDL button and signed-axis values. Recognized `[Hotkeys]` keys also support
+ordered alternatives. Repeated main hotkeys accept keyboard and supported SDL
+inputs; selected-game hotkeys still accept keyboard inputs only. A blank entry
+does not register a binding, and a higher-priority list, even if blank, replaces
+the lower list. Motors, paths, and other scalar keys must remain unique.
+Existing `TogglePause` lists are preserved, with standalone `Keyboard/Pause`
+appended only when needed. A single main binding is overridden as before.
+The reserved `Keyboard/Pause` check conservatively scans effective alternatives
+of other hotkeys and configured controls for that key, even in a chord PCSX2
+cannot register. Disabled pads and inactive multitap slots are ignored. This
+check is separate from the opt-in save, load, and reset checks and does not
 cover a later launch with a different CRC.
 
 Use `--check-coop-bindings` (Python: `check_coop_bindings=True`) with an explicit
@@ -166,7 +172,7 @@ deadzone or inversion settings are inconclusive. A pass means disjoint
 supported configured inputs, not connected hardware, independent devices, or
 a playable layout. The check does not change the generated files or manifest.
 
-The opt-in check also rejects a pad input shared with an effective standalone
+The opt-in check also rejects a pad input shared with any effective standalone
 save-state, load-state (including backup and fixed slots), or VM reset
 shortcut. For those same shortcuts it also rejects chords of two to four
 distinct controls when every member maps to a supported input and both pads
