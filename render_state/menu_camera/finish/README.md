@@ -216,8 +216,12 @@ XYOFFSET, and SCISSOR restoration under one tag. Independently verify
 the live blend target, context, and effective saved state, along with
 copied-image visibility, compatibility, and rights through the last read.
 Do not infer these from the scene or HUD; unknown prior overlays skip
-the blend. Supply canonical legal CT32/Z32 wire words: FRAME FBW is
-1–32 and the Z32 format nibble is 0, not PCSX2's internal `0x30`.
+the blend. Supply canonical legal CT32 wire words with FRAME FBW
+1–32. The default group uses Z32 (wire nibble 0). Use
+`split_blend_group_build_z24` only with fresh proof that both depth spans
+are Z24. Temporary ZBUF uses the selected page and masked depth writes;
+restore the exact current saved ZBUF for the touched context, with wire
+nibble 1 for Z24 and 0 for Z32.
 
 Use the full aligned group storage even with a smaller permitted
 capacity. Allow one serialized attempt per view at an empty primitive
@@ -227,6 +231,15 @@ once, then supply a fresh nonempty tag and vertex fields for later draws.
 A refusal before issue skips only the optional effect; uncertain work
 holds the whole pass without retry. `vh_slots_next` retains the sole
 submission. These encoders issue nothing and prove no live or hidden state.
+
+When `MENU_FINISH_HAS_SPLIT_COLOR_BLEND_MATCH` is available,
+`split_blend_group_build_for_color` adds a check for the direct LOCAL
+split path. Call it after verified scene setup, before finish/HUD, with
+the current draw binding, both ordered color pages and the pass depth
+mode. Keep the blend's own target, context, saved-state and copied-image
+proofs. A pre-issue mismatch consumes the group with a zero tag and
+skips only the blend; a failed mandatory scene or HUD check still holds
+the pass. The association grants no additional rights.
 
 ### Optional consecutive-pause pair
 

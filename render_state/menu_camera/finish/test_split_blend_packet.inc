@@ -283,6 +283,111 @@ static void blend_group_guard(const uint8_t *bytes, unsigned size)
     for (unsigned i = 0; i < size; ++i) assert(bytes[i] == 0xa5);
 }
 
+static void blend_test_z24(const CopiedSplit *candidate, const ViewHistory *history,
+                           const LateHudFrame *frame, const LateHudView *view, unsigned previous,
+                           const CsReadProof *live, const SplitBlendTargetProof *target,
+                           const SplitBlendPriorProof *prior, const uint8_t *legacy, unsigned size)
+{
+    const unsigned v = view->view, bank = target->context - 1;
+    const unsigned total = prior->contents == SPLIT_BLEND_PRIOR_NO_OVERLAYS ? 46 : 60;
+    const SplitBlendSaved saved = {
+        .frame = *frame, .view = v, .actor = view->actor, .dc = view->dc,
+        .extra = blend_test_shadow(target->context),
+        .frame_word = UINT64_C(0x34982066001000cf),
+        .zbuf = UINT64_C(0x01000093), /* Synthetic, independent ZBP; ZMSK clear. */
+        .xyoffset = UINT64_C(0x782100003357), .scissor = UINT64_C(0x00d3001c01ad0011),
+    };
+    enum { VALID, LOW_EDGE, HIGH_EDGE, STALE_CONTEXT, STALE_SAVED, Z32_SAVED, INTERNAL_Z32,
+           INTERNAL_Z24, RESERVED_LOW, RESERVED_HIGH, OTHER_PSM, SHORT_SPAN, PAST_END,
+           SAME_TARGET, OTHER_PRIOR_HALF, NO_RIGHT, SHORT_GROUP, BAD_FBW, BAD_Q, CASE_COUNT };
+    for (unsigned test = VALID; test < CASE_COUNT; ++test) {
+        SplitBlendSaved state = saved;
+        SplitBlendTargetProof proof = *target;
+        CsReadProof read = *live;
+        if (test == LOW_EDGE && !read.image.page) continue;
+        switch (test) {
+        case LOW_EDGE: proof.depth[v].page = 0; break;
+        case HIGH_EDGE:
+            if (read.image.page) {
+                proof.color[0].page = 0;
+                proof.color[1].page = 56;
+            }
+            proof.depth[v].page = 456;
+            state.zbuf |= UINT64_C(1) << 32; /* Also restore a set mask verbatim. */
+            break;
+        case STALE_CONTEXT: state.extra.context = (bank ^ 1u) + 1; break;
+        case STALE_SAVED: ++state.frame.identity_gen; break;
+        case Z32_SAVED: state.zbuf = 0x93; break;
+        case INTERNAL_Z32: state.zbuf = 0x30000093; break;
+        case INTERNAL_Z24: state.zbuf = 0x31000093; break;
+        case RESERVED_LOW: state.zbuf |= 0x200u; break;
+        case RESERVED_HIGH: state.zbuf |= UINT64_C(1) << 33; break;
+        case OTHER_PSM: state.zbuf = 0x02000093; break;
+        case SHORT_SPAN: --proof.depth[v ^ 1u].count; break;
+        case PAST_END: proof.depth[v].page = 457; break;
+        case SAME_TARGET: proof.depth[v].page = proof.color[v ^ 1u].page; break;
+        case OTHER_PRIOR_HALF: proof.depth[v].page = read.image.page + (v ^ 1u) * 56u; break;
+        case NO_RIGHT: read.rights &= ~CS_EXCLUDED; break;
+        case BAD_FBW: state.frame_word &= ~UINT64_C(0x003f0000); break;
+        case BAD_Q: state.extra.rgbaq = 0; break;
+        }
+        struct {
+            _Alignas(16) uint8_t before[16];
+            SplitBlendGroup group;
+            uint8_t after[16];
+        } guarded;
+        memset(&guarded, 0xa5, sizeof guarded);
+        guarded.group.attempted = 0;
+        const unsigned taken = split_blend_group_build_z24(candidate, history, frame, view, previous,
+            &read, &proof, prior, &state, &guarded.group, total - (test == SHORT_GROUP));
+        assert(guarded.group.attempted == 1);
+        const uint8_t *bytes = guarded.group.packet.bytes;
+        const int valid = test <= HIGH_EDGE;
+        assert(taken == (valid ? total : 0));
+        assert(blend_get_word(bytes) == (valid ? UINT64_C(0x1000000000008000) + total - 1 : 0));
+        assert(blend_get_word(bytes + 8) == (valid ? 0x0e : 0));
+        unsigned written = 16;
+        if (valid || test == BAD_Q) {
+            /* The legacy packet was independently decoded before this check.
+             * Only the checked target pages and the setup PSM can differ. */
+            for (unsigned offset = 16; offset < size; offset += 16) {
+                uint64_t expected = blend_get_word(legacy + offset);
+                if (offset == 16) expected = UINT64_C(0xff00000000080000) + proof.color[v].page;
+                if (offset == 32) expected = UINT64_C(0x101000000) + proof.depth[v].page;
+                assert(blend_get_word(bytes + offset) == expected);
+                assert(blend_get_word(bytes + offset + 8) == blend_get_word(legacy + offset + 8));
+            }
+            written = size;
+        }
+        if (valid) {
+            assert(state.zbuf != UINT64_C(0x101000000) + proof.depth[v].page);
+            blend_check_extra_words(bytes + size, &state.extra);
+            const uint64_t address[] = {0x4c + bank, 0x4e + bank, 0x18 + bank, 0x40 + bank};
+            const uint64_t data[] = {state.frame_word, state.zbuf, state.xyoffset, state.scissor};
+            check_words(bytes + size + 13 * 16, address, data, 4);
+            written = total * 16;
+        }
+        blend_group_guard(bytes + written, sizeof guarded.group.packet - written);
+        blend_group_guard(guarded.before, sizeof guarded.before);
+        blend_group_guard(guarded.after, sizeof guarded.after);
+        uint8_t snapshot[sizeof guarded];
+        memcpy(snapshot, &guarded, sizeof snapshot);
+        assert(!split_blend_group_build_z24(candidate, history, frame, view, previous, live, target,
+                                           prior, &saved, &guarded.group, total));
+        assert(!split_blend_group_build(candidate, history, frame, view, previous, live, target,
+                                       prior, &saved, &guarded.group, total));
+        assert(memcmp(snapshot, &guarded, sizeof snapshot) == 0);
+    }
+    /* A fresh attempt through the default path cannot consume a Z24 shadow. */
+    SplitBlendGroup out;
+    memset(&out, 0xa5, sizeof out);
+    out.attempted = 0;
+    assert(!split_blend_group_build(candidate, history, frame, view, previous, live, target,
+                                    prior, &saved, &out, total));
+    assert(out.attempted && !blend_get_word(out.packet.bytes) && !blend_get_word(out.packet.bytes + 8));
+    blend_group_guard(out.packet.bytes + 16, sizeof out.packet - 16);
+}
+
 static void blend_test_group(const CopiedSplit *candidate, const ViewHistory *history,
                              const LateHudFrame *frame, const LateHudView *view, unsigned previous,
                              const CsReadProof *live, const SplitBlendTargetProof *target,
@@ -383,6 +488,13 @@ static void blend_test_contexts(const CopiedSplit *candidate, const ViewHistory 
     assert(banked == (protect_hud ? 19u : 13u) && prim == 1);
     blend_test_extra_restore(bytes, size, 2);
     blend_test_group(candidate, history, frame, view, previous, live, &target, prior, bytes, size);
+    const uint8_t *wire[] = {legacy, bytes};
+    for (unsigned i = 0; i < 2; ++i) {
+        const unsigned bank = i ^ view->view;
+        target.context = bank + 1;
+        blend_test_z24(candidate, history, frame, view, previous, live, &target, prior, wire[bank], size);
+    }
+    target.context = 2;
 
     /* Reject without touching any byte, on the same genuine in-draw path. */
     enum { BAD_CONTEXT, MISSING_RIGHT, STALE_TARGET, WRONG_CONTENTS };
@@ -407,6 +519,45 @@ static void blend_test_contexts(const CopiedSplit *candidate, const ViewHistory 
     }
 }
 
+/* The scheduler's real test visits view 0 first. Use an independent
+ * synthetic in-draw binding to also exercise the packet builders in 1,0 order. */
+static void blend_test_lower_first(const CopiedSplit *candidate, const ViewHistory *history,
+                                   const LateHudFrame *frame, unsigned previous, const CsReadProof *live,
+                                   const SplitBlendTargetProof *target, const SplitBlendPriorProof *prior,
+                                   int protect_hud)
+{
+    ViewHistory lower = *history;
+    CopiedSplit copy = *candidate;
+    copy.history = &lower;
+    uint32_t render_state[0x1d0 / 4] = {0};
+    LateHudView view = {frame->frame_id, frame->identity_gen, render_state, sizeof render_state,
+                       1, 0x1cd000, 0x1de040, 0, LATE_HUD_ORIGIN_LOCAL};
+    const VhBinding binding = {116, 238, 457, view.actor};
+    lower.active = view;
+    lower.begun = 3;
+    lower.ready = 1;
+    lower.staged[1] = lower.committed[1] = binding;
+    CsReadProof read = *live;
+    read.view = 1;
+    read.dc = view.dc;
+    read.binding = binding;
+    SplitBlendTargetProof proof = *target;
+    proof.view = 1;
+    proof.dc = view.dc;
+    proof.prior_half.page += 56;
+    SplitBlendPriorProof contents = *prior;
+    contents.view = 1;
+    BlendContextPacket packet;
+    assert(blend_test_opt_in(&copy, &lower, frame, &view, previous, &read, &proof, &contents,
+                             protect_hud, &packet));
+    if (protect_hud)
+        blend_check_hud_words(&packet.protected, proof.color[1].page, proof.depth[1].page, proof.prior_half.page, 1);
+    else
+        blend_check_words(&packet.clean, proof.color[1].page, proof.depth[1].page, proof.prior_half.page);
+    blend_test_contexts(&copy, &lower, frame, &view, previous, &read, &proof, &contents, protect_hud,
+                        protect_hud ? packet.protected.bytes : packet.clean.bytes);
+}
+
 static void blend_cases_in_draw(const CopiedSplit *candidate, const ViewHistory *history,
                                  const LateHudFrame *frame, const LateHudView *view, unsigned previous,
                                  const CsReadProof *live, unsigned prior_page, int wanted, int protect_hud)
@@ -422,6 +573,9 @@ static void blend_cases_in_draw(const CopiedSplit *candidate, const ViewHistory 
         blend_prior_refused(candidate, history, frame, view, previous, live, &good, &prior, protect_hud);
         return;
     }
+
+    if (!v && prior_page && frame->frame_id == 2)
+        blend_test_lower_first(candidate, history, frame, previous, live, &good, &prior, protect_hud);
 
     if (protect_hud) {
         SplitBlendHudPacket packet;

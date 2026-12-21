@@ -174,6 +174,9 @@ def test_menu_camera_freestanding_ee(tmp_path):
     assert ("menu_finish_slots_begin_checked_hud" in symbols) == (
         "vh_slots_begin_checked_hud" in symbols
     )
+    assert ("split_color_matches_blend" in symbols) == (
+        "split_blend_group_build_for_color" in symbols
+    )
     for obj in (objects[0], objects[1], str(combined)):
         undefined = subprocess.check_output([nm, "-u", obj], text=True)
         assert not undefined.strip(), undefined

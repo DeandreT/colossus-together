@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-#include "split_blend_packet.h"
+#include "split_blend_packet_internal.h"
 
 enum {
     WIDTH = 512, HEIGHT = 224, PITCH_UNITS = WIDTH / 64,
@@ -135,12 +135,13 @@ static int prepare_blend(const CopiedSplit *candidate, const ViewHistory *histor
 }
 
 static void write_blend(uint8_t *out, const SplitBlendTargetProof *proof,
-                        uint32_t half_page, const CsFootprint *rects, unsigned count)
+                        uint32_t half_page, const CsFootprint *rects, unsigned count,
+                        unsigned zbuf_psm)
 {
     const unsigned v = proof->view, bank = proof->context - 1u;
-    /* CT32 frame writes spare alpha. The all-pass depth test uses masked Z32. */
+    /* CT32 frame writes spare alpha. The all-pass depth test masks depth writes. */
     const uint64_t color = proof->color[v].page | ((uint64_t)PITCH_UNITS << 16) | (UINT64_C(255) << 56);
-    const uint64_t depth = proof->depth[v].page | (UINT64_C(1) << 32);
+    const uint64_t depth = proof->depth[v].page | zbuf_psm | (UINT64_C(1) << 32);
     const uint64_t offset = XY_ORIGIN | ((uint64_t)XY_ORIGIN << 32);
     const uint64_t alpha = (UINT64_C(64) << 32) | (1u << 6) | (2u << 4) | (1u << 2);
     /* Sprite, texture, blend, fixed UV, selected context. */
@@ -168,19 +169,33 @@ static void write_blend(uint8_t *out, const SplitBlendTargetProof *proof,
         p = put_rect(p, half_page, &rects[i], bank);
 }
 
+int split_blend_encode_payload(const CopiedSplit *candidate, const ViewHistory *history,
+                               const LateHudFrame *frame, const LateHudView *view,
+                               unsigned previous, const CsReadProof *live,
+                               const SplitBlendTargetProof *proof, const SplitBlendPriorProof *prior,
+                               SplitBlendPriorContents expected, unsigned zbuf_psm, uint8_t *out)
+{
+    static const CsFootprint whole_view = {0, 0, WIDTH, HEIGHT};
+    const int clean = expected == SPLIT_BLEND_PRIOR_NO_OVERLAYS;
+    const CsFootprint *rects = clean ? clean_rects : hud_rects;
+    const unsigned count = clean ? RECT_COUNT(clean_rects) : RECT_COUNT(hud_rects);
+    uint32_t half_page;
+    if (!out || ((uintptr_t)out & 15u) ||
+        !prepare_blend(candidate, history, frame, view, previous, live, proof, prior,
+                       expected, clean ? &whole_view : rects, clean ? 1u : count, &half_page))
+        return 0;
+    write_blend(out, proof, half_page, rects, count, zbuf_psm);
+    return 1;
+}
+
 int split_blend_packet_build_for_context(const CopiedSplit *candidate, const ViewHistory *history,
                                          const LateHudFrame *frame, const LateHudView *view,
                                          unsigned previous, const CsReadProof *live,
                                          const SplitBlendTargetProof *proof, const SplitBlendPriorProof *prior,
                                          SplitBlendPacket *out)
 {
-    const CsFootprint whole_view = {0, 0, WIDTH, HEIGHT};
-    uint32_t half_page;
-    if (!out || ((uintptr_t)out & 15u) ||
-        !prepare_blend(candidate, history, frame, view, previous, live, proof, prior,
-                       SPLIT_BLEND_PRIOR_NO_OVERLAYS, &whole_view, 1, &half_page)) return 0;
-    write_blend(out->bytes, proof, half_page, clean_rects, RECT_COUNT(clean_rects));
-    return 1;
+    return split_blend_encode_payload(candidate, history, frame, view, previous, live, proof, prior,
+                                      SPLIT_BLEND_PRIOR_NO_OVERLAYS, SPLIT_BLEND_Z32_PSM, (uint8_t *)out);
 }
 
 int split_blend_hud_packet_build_for_context(const CopiedSplit *candidate, const ViewHistory *history,
@@ -189,13 +204,8 @@ int split_blend_hud_packet_build_for_context(const CopiedSplit *candidate, const
                                              const SplitBlendTargetProof *proof, const SplitBlendPriorProof *prior,
                                              SplitBlendHudPacket *out)
 {
-    uint32_t half_page;
-    if (!out || ((uintptr_t)out & 15u) ||
-        !prepare_blend(candidate, history, frame, view, previous, live, proof, prior,
-                       SPLIT_BLEND_PRIOR_LOCAL_HP_GRIP_ONLY, hud_rects, RECT_COUNT(hud_rects), &half_page))
-        return 0;
-    write_blend(out->bytes, proof, half_page, hud_rects, RECT_COUNT(hud_rects));
-    return 1;
+    return split_blend_encode_payload(candidate, history, frame, view, previous, live, proof, prior,
+                                      SPLIT_BLEND_PRIOR_LOCAL_HP_GRIP_ONLY, SPLIT_BLEND_Z32_PSM, (uint8_t *)out);
 }
 
 int split_blend_packet_build(const CopiedSplit *candidate, const ViewHistory *history,

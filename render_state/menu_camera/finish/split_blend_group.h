@@ -4,6 +4,9 @@
 
 #include "blend_extra_restore.h"
 #include "split_blend_packet.h"
+#ifdef MENU_FINISH_HAS_SPLIT_COLOR_BLEND_MATCH
+#include "split_color.h"
+#endif
 
 enum {
     SPLIT_BLEND_GROUP_EXTRA_QWORDS = BLEND_EXTRA_RESTORE_QWORDS + 4,
@@ -13,7 +16,8 @@ enum {
 
 /* Independently observed and legal pre-blend state for this exact active
  * binding. The context in extra applies to all banked words below as well.
- * FRAME must be CT32, ZBUF must be Z32 in wire encoding. */
+ * FRAME must be CT32. ZBUF must be canonical wire Z32 or Z24 as required
+ * by the entry point; observe it independently of the temporary setup. */
 typedef struct {
     LateHudFrame frame;
     uint32_t view, actor, dc;
@@ -37,7 +41,9 @@ typedef struct {
  * proofs and private aligned storage disjoint from all inputs and live
  * groups. Reuse only in a different draw after all readers release it.
  * The existing copied-image, continuity, target and classification contracts
- * still apply. The owner supplies an empty primitive boundary, exact
+ * still apply. This entry point requires two attested Z32 depth spans
+ * and the saved Z32 ZBUF for the touched context.
+ * The owner supplies an empty primitive boundary, exact
  * ordering and ownership through completion, without interleaved writes.
  *
  * A positive return is the exact QW count at &out->packet (read as bytes)
@@ -51,5 +57,29 @@ unsigned split_blend_group_build(const CopiedSplit *, const ViewHistory *,
                                  const CsReadProof *, const SplitBlendTargetProof *,
                                  const SplitBlendPriorProof *, const SplitBlendSaved *,
                                  SplitBlendGroup *out, unsigned capacity_qw);
+
+/* Same contract and footprint. Calling this entry point explicitly attests
+ * that both independently verified depth spans are Z24 for this use, with
+ * the exact current canonical Z24 ZBUF separately observed for the selected
+ * context. Do not infer either span's format from the saved ZBUF or pages. */
+unsigned split_blend_group_build_z24(const CopiedSplit *, const ViewHistory *,
+                                     const LateHudFrame *, const LateHudView *, unsigned previous,
+                                     const CsReadProof *, const SplitBlendTargetProof *,
+                                     const SplitBlendPriorProof *, const SplitBlendSaved *,
+                                     SplitBlendGroup *out, unsigned capacity_qw);
+
+#ifdef MENU_FINISH_HAS_SPLIT_COLOR_BLEND_MATCH
+/* Complete blend for an actual draw in the checked direct color pass. In
+ * addition to the standalone contracts, bind both ordered color pages and
+ * the explicit depth format to its checked scene. Target depth spans,
+ * context and saved words still need independent proof. Before issue, a
+ * mismatch consumes the fresh group with a zero tag and leaves the pass
+ * unchanged. Never retry issued or uncertain work. */
+unsigned split_blend_group_build_for_color(
+    const SplitColorPass *, SplitColorDepth, const CopiedSplit *, const ViewHistory *,
+    const LateHudFrame *, const LateHudView *, unsigned previous, const CsReadProof *,
+    const SplitBlendTargetProof *, const SplitBlendPriorProof *, const SplitBlendSaved *,
+    SplitBlendGroup *out, unsigned capacity_qw);
+#endif
 
 #endif

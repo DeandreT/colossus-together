@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "split_blend_group.h"
+#include "split_blend_packet_internal.h"
 
 enum { QW = 16, FRAME_1 = 0x4c, ZBUF_1 = 0x4e, XYOFFSET_1 = 0x18, SCISSOR_1 = 0x40 };
 
@@ -22,52 +23,53 @@ static int current_saved(const LateHudFrame *frame, const LateHudView *view,
            s->extra.context == target->context;
 }
 
-static int canonical_targets(const SplitBlendSaved *s)
+static int canonical_targets(const SplitBlendSaved *s, unsigned zbuf_psm)
 {
-    /* CT32 and Z32 both encode their PSM as zero on the wire. In
-     * particular, the ZBUF format nibble and adjacent reserved bits
-     * must not carry a software-internal format identifier. */
+    /* Outside ZBP and ZMSK, require exactly the selected wire PSM.
+     * This also rejects internal format identifiers and reserved bits. */
     const uint64_t scissor = s->scissor;
     return !(s->frame_word & ~UINT64_C(0xffffffff003f01ff)) &&
            (s->frame_word & UINT64_C(0x003f0000)) &&
            (s->frame_word & UINT64_C(0x003f0000)) <= UINT64_C(0x00200000) &&
-           !(s->zbuf & ~UINT64_C(0x00000001000001ff)) &&
+           (s->zbuf & ~UINT64_C(0x00000001000001ff)) == zbuf_psm &&
            !(s->xyoffset & ~UINT64_C(0x0000ffff0000ffff)) &&
            !(scissor & ~UINT64_C(0x07ff07ff07ff07ff)) &&
            (scissor & 2047u) <= ((scissor >> 16) & 2047u) &&
            ((scissor >> 32) & 2047u) <= (scissor >> 48);
 }
 
-unsigned split_blend_group_build(const CopiedSplit *copy, const ViewHistory *history,
-                                 const LateHudFrame *frame, const LateHudView *view, unsigned previous,
-                                 const CsReadProof *live, const SplitBlendTargetProof *target,
-                                 const SplitBlendPriorProof *prior, const SplitBlendSaved *saved,
-                                 SplitBlendGroup *out, unsigned capacity_qw)
+static int begin_group(SplitBlendGroup *out)
 {
     if (!out || ((uintptr_t)out & 15u) || out->attempted) return 0;
     out->attempted = 1;
+    ad((unsigned char *)&out->packet, 0, 0);
+    return 1;
+}
+
+static unsigned encode_group(const CopiedSplit *copy, const ViewHistory *history,
+                             const LateHudFrame *frame, const LateHudView *view, unsigned previous,
+                             const CsReadProof *live, const SplitBlendTargetProof *target,
+                             const SplitBlendPriorProof *prior, const SplitBlendSaved *saved,
+                             SplitBlendGroup *out, unsigned capacity_qw, unsigned zbuf_psm)
+{
     unsigned char *const bytes = (unsigned char *)&out->packet;
-    ad(bytes, 0, 0);
     if (!prior || capacity_qw > SPLIT_BLEND_GROUP_HUD_QWORDS ||
-        !current_saved(frame, view, target, saved) || !canonical_targets(saved)) return 0;
+        !current_saved(frame, view, target, saved) || !canonical_targets(saved, zbuf_psm)) return 0;
 
     unsigned total;
     switch (prior->contents) {
     case SPLIT_BLEND_PRIOR_NO_OVERLAYS:
         total = SPLIT_BLEND_GROUP_CLEAN_QWORDS;
-        if (capacity_qw < total ||
-            !split_blend_packet_build_for_context(copy, history, frame, view, previous, live,
-                                                  target, prior, &out->packet.clean)) return 0;
         break;
     case SPLIT_BLEND_PRIOR_LOCAL_HP_GRIP_ONLY:
         total = SPLIT_BLEND_GROUP_HUD_QWORDS;
-        if (capacity_qw < total ||
-            !split_blend_hud_packet_build_for_context(copy, history, frame, view, previous, live,
-                                                      target, prior, &out->packet.protected_hud)) return 0;
         break;
     default:
         return 0;
     }
+    if (capacity_qw < total ||
+        !split_blend_encode_payload(copy, history, frame, view, previous, live, target, prior,
+                                    prior->contents, zbuf_psm, bytes)) return 0;
 
     /* The existing builder supplied the payload in its final position.
      * Invalidate its tag until the complete restoration is present. */
@@ -84,3 +86,40 @@ unsigned split_blend_group_build(const CopiedSplit *copy, const ViewHistory *his
     ad(bytes, 0x0e, UINT64_C(0x1000000000008000) | (total - 1u));
     return total;
 }
+
+unsigned split_blend_group_build(const CopiedSplit *copy, const ViewHistory *history,
+                                 const LateHudFrame *frame, const LateHudView *view, unsigned previous,
+                                 const CsReadProof *live, const SplitBlendTargetProof *target,
+                                 const SplitBlendPriorProof *prior, const SplitBlendSaved *saved,
+                                 SplitBlendGroup *out, unsigned capacity_qw)
+{
+    if (!begin_group(out)) return 0;
+    return encode_group(copy, history, frame, view, previous, live, target, prior, saved, out,
+                        capacity_qw, SPLIT_BLEND_Z32_PSM);
+}
+
+unsigned split_blend_group_build_z24(const CopiedSplit *copy, const ViewHistory *history,
+                                     const LateHudFrame *frame, const LateHudView *view, unsigned previous,
+                                     const CsReadProof *live, const SplitBlendTargetProof *target,
+                                     const SplitBlendPriorProof *prior, const SplitBlendSaved *saved,
+                                     SplitBlendGroup *out, unsigned capacity_qw)
+{
+    if (!begin_group(out)) return 0;
+    return encode_group(copy, history, frame, view, previous, live, target, prior, saved, out,
+                        capacity_qw, SPLIT_BLEND_Z24_PSM);
+}
+
+#ifdef MENU_FINISH_HAS_SPLIT_COLOR_BLEND_MATCH
+unsigned split_blend_group_build_for_color(
+    const SplitColorPass *pass, SplitColorDepth depth, const CopiedSplit *copy, const ViewHistory *history,
+    const LateHudFrame *frame, const LateHudView *view, unsigned previous, const CsReadProof *live,
+    const SplitBlendTargetProof *target, const SplitBlendPriorProof *prior, const SplitBlendSaved *saved,
+    SplitBlendGroup *out, unsigned capacity_qw)
+{
+    if (!begin_group(out) || !target ||
+        !split_color_matches_blend(pass, frame, view, depth, target->color[0].page, target->color[1].page))
+        return 0;
+    return encode_group(copy, history, frame, view, previous, live, target, prior, saved, out,
+                        capacity_qw, depth == SPLIT_COLOR_Z24 ? SPLIT_BLEND_Z24_PSM : SPLIT_BLEND_Z32_PSM);
+}
+#endif

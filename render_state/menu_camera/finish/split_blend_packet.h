@@ -44,7 +44,8 @@ typedef struct {
 
 /* Independently verify the actual local target for this frame/view/DC.
  * Supply both 512x224 CT32 color spans (512 pitch), both distinct masked
- * 512x224 Z32 spans, and separately attest the exact active 56-page half
+ * 512x224 depth spans in the format required by the entry point (Z32 for
+ * the packet builders), and separately attest the exact active 56-page half
  * of the preceding image's actual backing. Do not infer that span from the
  * copied image dimensions. context is the independently verified GS context (1 or 2). Set ready to
  * 1 only with those bindings and exclusive target ownership through the
