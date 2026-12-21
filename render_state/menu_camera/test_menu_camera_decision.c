@@ -49,6 +49,8 @@ static int read_evidence(void *user, uint32_t incoming, McdEvidence *out)
 {
     Fixture *f = user;
     assert(incoming == MAIN_VIEW || incoming == OTHER_VIEW);
+    assert(out->evidence_seq == 0 && out->fullscreen_bank_seq[0] == 0 &&
+           out->fullscreen_bank_seq[1] == 0);
     ++f->reads;
     if (f->during_read) f->during_read(f);
     if (f->reads == f->failed_read) return 0;

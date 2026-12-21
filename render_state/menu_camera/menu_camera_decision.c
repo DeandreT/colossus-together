@@ -528,8 +528,8 @@ McdStatus mcd_prepare_render(
     uint64_t frame_id,
     uint32_t captured_camera,
     const McdCallbacks *cb) {
-    McdEvidence ev1, ev2, ev3;
-    McdClassification cls1, cls2, cls3;
+    McdEvidence ev1, ev2;
+    McdClassification cls1, cls2;
     McdStatus status;
     int rc;
 
@@ -632,26 +632,26 @@ McdStatus mcd_prepare_render(
 
         /* Re-verify identities, camera/owner bindings, lifecycle, render state,
          * and clean fullscreen banks afresh after restore_fullscreen returns. */
-        status = read_and_validate_step(st, frame_id, captured_camera, cb, &ev3, &cls3);
+        status = read_and_validate_step(st, frame_id, captured_camera, cb, &ev2, &cls2);
         if (status == MCD_ERR_RENDER_SKIPPED) return record_fade_skip(st);
         if (status != MCD_OK) {
             st->in_prepare = 0u;
             fail_closed(st, MCD_PHASE_FAILED, MCD_REASON_REJECTED);
             return status;
         }
-        if (!same_incarnation_and_bindings(&st->bounds, &ev1, &ev3)) {
+        if (!same_incarnation_and_bindings(&st->bounds, &ev1, &ev2)) {
             st->in_prepare = 0u;
             fail_closed(st, MCD_PHASE_FAILED, MCD_REASON_REJECTED);
             return MCD_ERR_IDENTITY_CHANGED;
         }
-        if (cls3.effective_mode == MCD_MODE_FULLSCREEN && ev3.shadow_local_dirty != 0u) {
+        if (cls2.effective_mode == MCD_MODE_FULLSCREEN && ev2.shadow_local_dirty != 0u) {
             st->in_prepare = 0u;
             fail_closed(st, MCD_PHASE_FAILED, MCD_REASON_RESTORE_FAILED);
             return MCD_ERR_RESTORE_FAILED;
         }
 
         st->in_prepare = 0u;
-        return publish_ready(st, captured_camera, &ev3, &cls3);
+        return publish_ready(st, captured_camera, &ev2, &cls2);
     }
 
     st->in_prepare = 0u;
