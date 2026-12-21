@@ -232,13 +232,12 @@ static int actor_position(sp_provider *p, uint32_t actor, float dst[4])
     return 1;
 }
 
-static int coordinates(sp_provider *p, uint32_t i)
+static int coordinates(sp_provider *p, const float pos[4], su_actor *a)
 {
-    su_actor *a = &p->actors[i];
     float x = as_float(0x7fc00000u), z = x;
     a->rounded_x = a->rounded_z = INT32_MIN;
-    p->config.get_chip(p->position[i], &a->rounded_x, &a->rounded_z);
-    p->config.get_chip_float(p->position[i], &x, &z);
+    p->config.get_chip(pos, &a->rounded_x, &a->rounded_z);
+    p->config.get_chip_float(pos, &x, &z);
     if (!finite_float(x) || !finite_float(z) || x < 0 || z < 0 ||
         x >= (float)p->config.width || z >= (float)p->config.height ||
         a->rounded_x < 0 || a->rounded_z < 0 ||
@@ -268,7 +267,7 @@ void sp_begin(void *ctx)
         p->actors[i].active = (uint8_t)p->refs[i].active;
         if (!p->refs[i].active) continue;
         if (i && !actor_position(p, p->refs[i].actor, p->position[i])) goto done;
-        if (!coordinates(p, i)) goto done;
+        if (!coordinates(p, p->position[i], &p->actors[i])) goto done;
     }
     if (same_refs(p)) {
         p->admission_denied = 0;
@@ -278,22 +277,46 @@ done:
     p->busy = 0;
 }
 
+static int cell_view(sp_provider *p, const sp_map_header *h, uint32_t index, su_cell *c)
+{
+    uint32_t desc, extra, mode = 0;
+    if (!word(p, h->table + index * 24 + 16, &desc) ||
+        !word(p, h->table + index * 24 + 20, &extra)) return 0;
+    if (desc && !word(p, desc, &mode)) return 0;
+    if (mode > 5) { fault(p, SP_MAP); return 0; }
+    c->descriptor = desc; c->mode = (uint8_t)mode; c->extra = (uint8_t)(extra != 0);
+    return 1;
+}
+
+static int rect_list(sp_provider *p, uint32_t descriptor, uint32_t stride,
+                     uint32_t *count, uint32_t *list)
+{
+    if (!word(p, descriptor + 0x14, count) || !word(p, descriptor + 0x18, list)) return 0;
+    if (*count > SP_RECT_CAP) { fault(p, SP_CAPACITY); return 0; }
+    if (*count && ((*list & 3u) || !region(*list, *count * stride))) {
+        fault(p, SP_MAP); return 0;
+    }
+    return 1;
+}
+
+static int read_rect(sp_provider *p, uint32_t address, uint32_t stride, su_rect *r)
+{
+    unsigned char b[12];
+    if (!read_bytes(p, address, b, stride)) return 0;
+    r->x = little16(b); r->z = little16(b + 2); r->width = little16(b + 4);
+    r->height = stride == 8 ? 1 : little16(b + 6);
+    return 1;
+}
+
 static int views(sp_provider *p, const sp_map_header *h)
 {
     uint32_t i, k, n = h->width * h->height;
-    for (i = 0; i < n; ++i) {
-        uint32_t desc, extra, mode = 0;
-        if (!word(p, h->table + i * 24 + 16, &desc) ||
-            !word(p, h->table + i * 24 + 20, &extra)) return 0;
-        if (desc && !word(p, desc, &mode)) return 0;
-        if (mode > 5) { fault(p, SP_MAP); return 0; }
-        p->cells[i].descriptor = desc; p->cells[i].mode = (uint8_t)mode;
-        p->cells[i].extra = (uint8_t)(extra != 0);
-    }
+    for (i = 0; i < n; ++i)
+        if (!cell_view(p, h, i, &p->cells[i])) return 0;
     for (i = 0; i < 2; ++i) {
         su_actor *a = &p->actors[i];
         const su_cell *c;
-        uint32_t count = 0, list = 0, stride;
+        uint32_t count, list, stride;
         a->explicit_coords = 0; a->coords = 0; a->coord_count = 0;
         a->rects = p->rects[i]; a->rect_count = 0;
         a->near_radius = h->near_radius; a->outer_band = h->outer_band;
@@ -301,20 +324,62 @@ static int views(sp_provider *p, const sp_map_header *h)
         c = &p->cells[(uint32_t)a->containing_z * h->width + (uint32_t)a->containing_x];
         a->descriptor = c->descriptor; a->mode = c->mode; a->extra = c->extra;
         if (!(a->mode == 5 || (a->mode >= 1 && a->mode <= 3))) continue;
-        if (!word(p, a->descriptor + 0x14, &count) || !word(p, a->descriptor + 0x18, &list)) return 0;
-        if (count > SP_RECT_CAP) { fault(p, SP_CAPACITY); return 0; }
         stride = a->mode == 5 ? 8u : 12u;
-        if (count && ((list & 3u) || !region(list, count * stride))) { fault(p, SP_MAP); return 0; }
-        for (k = 0; k < count; ++k) {
-            unsigned char b[12];
-            su_rect *r = &p->rects[i][k];
-            if (!read_bytes(p, list + k * stride, b, stride)) return 0;
-            r->x = little16(b); r->z = little16(b + 2); r->width = little16(b + 4);
-            r->height = a->mode == 5 ? 1 : little16(b + 6);
-        }
+        if (!rect_list(p, a->descriptor, stride, &count, &list)) return 0;
+        for (k = 0; k < count; ++k)
+            if (!read_rect(p, list + k * stride, stride, &p->rects[i][k])) return 0;
         a->rect_count = count;
     }
     return 1;
+}
+
+static int keep_rows(sp_provider *p, const sp_map_header *h, uint32_t descriptor)
+{
+    uint32_t count, list, i;
+    if (!rect_list(p, descriptor, 8, &count, &list)) return 0;
+    for (i = 0; i < count; ++i) {
+        su_rect row;
+        if (!read_rect(p, list + i * 8, 8, &row)) return 0;
+        if (row.x < 0 || row.z < 0 || row.width <= 0 ||
+            (uint32_t)(row.x + row.width) > h->width || (uint32_t)row.z >= h->height) {
+            fault(p, SP_MAP); return 0;
+        }
+        /* Mode 5 retains exactly the listed row spans, independent of radius. */
+        uint32_t start = (uint32_t)row.z * h->width + (uint32_t)row.x;
+        for (uint32_t x = 0; x < (uint32_t)row.width; ++x)
+            p->prior_keep_p2[start + x] |= SU_KEEP_BOTH;
+    }
+    return 1;
+}
+
+static int collect_return_keep(sp_provider *p)
+{
+    float position[4] SP_ALIGN;
+    su_actor a = {0};
+    su_cell center;
+    const sp_map_header *h = &p->geometry;
+    if (!p->refs[1].active) return 1;
+    if (!actor_position(p, p->refs[1].actor, position) || !coordinates(p, position, &a) ||
+        !cell_view(p, h, (uint32_t)a.containing_z * h->width + (uint32_t)a.containing_x, &center))
+        return 0;
+    a.active = 1; a.mode = center.mode; a.extra = center.extra; a.descriptor = center.descriptor;
+    a.near_radius = p->actors[1].near_radius; a.outer_band = p->actors[1].outer_band;
+    if (a.mode == 5) return keep_rows(p, h, a.descriptor) && plan_epoch(p);
+
+    /* Unlike selection enumeration, retention includes the last row/column. */
+    const int64_t radius = (int64_t)a.near_radius + a.outer_band;
+    const int64_t left = a.rounded_x - radius, right = a.rounded_x + radius;
+    const int64_t top = a.rounded_z - radius, bottom = a.rounded_z + radius;
+    for (int32_t z = top > 0 ? (int32_t)top : 0; z < bottom && z < (int32_t)h->height; ++z) {
+        for (int32_t x = left > 0 ? (int32_t)left : 0; x < right && x < (int32_t)h->width; ++x) {
+            const uint32_t index = (uint32_t)z * h->width + (uint32_t)x;
+            su_cell candidate;
+            if (!cell_view(p, h, index, &candidate)) return 0;
+            if (su_p2_keeps(&a, &candidate, x, z)) p->prior_keep_p2[index] |= SU_KEEP_BOTH;
+        }
+    }
+    /* A partial mask on a failed sample is unusable under the sticky fault. */
+    return plan_epoch(p);
 }
 
 static int pure_policy(void *ctx, const su_actor *a, const su_cell *cell,
@@ -412,7 +477,7 @@ static void submit_plan(sp_provider *p)
         i = p->config.batch(&args);
         clear_scope(p);
         if (i != 1) { fault(p, SP_BATCH); return; }
-        if (!plan_epoch(p) || p->fault != SP_OK) return;
+        if (p->fault != SP_OK || !plan_epoch(p) || !collect_return_keep(p)) return;
     }
     if (tile_result != 0) { fault(p, SP_BATCH); return; }
     p->submitted = 1;
@@ -464,7 +529,7 @@ static int refresh_p2(sp_provider *p, float saved_pos[4], int32_t saved_coords[4
     saved_coords[2] = p->actors[1].containing_x;
     saved_coords[3] = p->actors[1].containing_z;
     if (!actor_position(p, p->refs[1].actor, p->position[1]) ||
-        !coordinates(p, 1) || !same_refs(p)) {
+        !coordinates(p, p->position[1], &p->actors[1]) || !same_refs(p)) {
         for (i = 0; i < 4; ++i) p->position[1][i] = saved_pos[i];
         p->actors[1].rounded_x = saved_coords[0];
         p->actors[1].rounded_z = saved_coords[1];

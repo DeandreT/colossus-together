@@ -638,6 +638,119 @@ static void callback_and_batch_failures(void)
     assert(batch_calls == 1 && notices == 1 && sp_keep_record(&p, RECORD));
 }
 
+enum {
+    BOUNDARY_RETURN, BOUNDARY_FINAL, BOUNDARY_STILL, BOUNDARY_MODE5,
+    BOUNDARY_DESCRIPTOR, BOUNDARY_BAD_POINT, BOUNDARY_BAD_CELL
+};
+static unsigned boundary_case, boundary_policy_calls;
+
+static uint32_t boundary_batch(const sp_batch_args *args)
+{
+    const int first = batch_calls == 0;
+    assert(args->min_x == (first ? 0u : 16u) && args->min_z == 0 &&
+           args->count == (first ? 30u : 6u));
+    if (first) boundary_policy_calls = policy_calls;
+    assert(policy_calls == boundary_policy_calls && !p.admission_denied);
+    assert(verified_batch(args) == 1); /* Exact approved plan and real predicate. */
+    if (boundary_case == BOUNDARY_STILL) return 1;
+    if (first) {
+        if (boundary_case == BOUNDARY_BAD_POINT) {
+            put(P2 + 0xa0, 0x7fc00000u);
+        } else if (boundary_case == BOUNDARY_BAD_CELL) {
+            bad_read = TABLE + cell(17, 7) * 24 + 16;
+            position(P2 + 0xa0, 14.515625f, 7.25f);
+        } else if (boundary_case == BOUNDARY_MODE5) {
+            /* The center and row list are new, even without a position change. */
+            descriptor(DESC1, RECTS1, 5, 54, 7, 2);
+            put(TABLE + cell(14, 7) * 24 + 16, DESC1);
+        } else if (boundary_case == BOUNDARY_DESCRIPTOR) {
+            /* Cross a containing-cell boundary with the same rounded chip.
+             * The new mode-3 center only retains matching descriptors. */
+            descriptor(DESC1, RECTS1, 3, 15, 7, 1);
+            put(TABLE + cell(17, 7) * 24 + 16, DESC1);
+            position(P2 + 0xa0, 15.015625f, 7.25f);
+        } else {
+            position(P2 + 0xa0, 14.515625f, 7.25f);
+        }
+    } else {
+        if (boundary_case == BOUNDARY_MODE5)
+            put(TABLE + cell(14, 7) * 24 + 16, 0);
+        if (boundary_case == BOUNDARY_DESCRIPTOR) {
+            put(TABLE + cell(15, 7) * 24 + 16, 0);
+            /* Keep the mask's old interest even though the candidate changes. */
+            put(TABLE + cell(17, 7) * 24 + 16, DESC0);
+        }
+        position(P2 + 0xa0, boundary_case == BOUNDARY_FINAL ? 13.484375f :
+                 boundary_case == BOUNDARY_DESCRIPTOR ? 14.96875f : 14.46875f, 7.25f);
+    }
+    return 1;
+}
+
+static void keep_both(uint32_t x, int retained)
+{
+    for (uint32_t layer = 0; layer < 2; ++layer) {
+        record(x, 7, layer);
+        assert(sp_keep_record(&p, RECORD) == (uint32_t)retained);
+    }
+}
+
+static void batch_return_keeps(void)
+{
+    const sp_batch_args args = {COORDS, 1, 0, 0, 16, 16, 14, 7, 14, 7};
+    for (boundary_case = BOUNDARY_RETURN; boundary_case <= BOUNDARY_BAD_CELL; ++boundary_case) {
+        sp_config c = setup();
+        const int descriptor_step = boundary_case == BOUNDARY_DESCRIPTOR;
+        c.batch = boundary_batch;
+        assert(sp_init(&p, &c));
+        position(GC + 0x340, 14.484375f, 7.25f);
+        position(P2 + 0xa0, descriptor_step ? 14.984375f : 14.484375f, 7.25f);
+        if (descriptor_step) {
+            /* Exclude x=17 from the initial mode-0 keep and selection
+             * even though P2 rounds to 15. P1 still supplies x=11..16. */
+            descriptor(DESC0, RECTS0, 3, 17, 7, 1);
+            for (uint32_t z = 4; z < 10; ++z)
+                put(TABLE + cell(17, z) * 24 + 16, DESC0);
+        }
+        put(COORDS, 14); put(COORDS + 4, 7);
+        sp_begin(&p);
+        expected_decision(36, 1);
+        if (descriptor_step || boundary_case == BOUNDARY_MODE5)
+            sp_fallback_checked(&p, decide_plan, &decision);
+        else
+            sp_submit_checked(&p, &args, decide_plan, &decision);
+        assert(decision.calls == 1 && policy_calls == boundary_policy_calls);
+        assert(!p.scope_active && !p.active_batch && !p.active_iteration && !p.busy);
+        if (boundary_case >= BOUNDARY_BAD_POINT) {
+            const sp_fault expected = boundary_case == BOUNDARY_BAD_POINT ? SP_GEOMETRY : SP_READ;
+            assert(batch_calls == 1 && !p.submitted && p.fault == expected && notices == 1);
+            sp_refresh_keep(&p); sp_begin(&p);
+            keep_both(50, 1);
+            assert(p.fault == expected && notices == 1 && batch_calls == 1);
+            continue;
+        }
+        assert(batch_calls == 2 && p.submitted && p.keep_stale && p.fault == SP_OK);
+        assert(!memcmp(&p.plan, &decision.approved, sizeof(p.plan)));
+        if (boundary_case == BOUNDARY_FINAL)
+            position(P2 + 0xa0, 14.46875f, 7.25f); /* Last return differed from final refresh. */
+        sp_refresh_keep(&p);
+        assert(!p.keep_stale && p.fault == SP_OK && batch_calls == 2 && decision.calls == 1);
+        keep_both(11, !descriptor_step);
+        keep_both(17, boundary_case == BOUNDARY_RETURN || boundary_case == BOUNDARY_FINAL ||
+                      descriptor_step);
+        keep_both(10, boundary_case == BOUNDARY_FINAL);
+        keep_both(54, boundary_case == BOUNDARY_MODE5);
+        keep_both(56, 0);
+        if (boundary_case == BOUNDARY_STILL)
+            assert(!memcmp(p.plan.keep_p2, decision.approved.keep_p2, sizeof(p.plan.keep_p2)));
+        sp_begin(&p);
+        sp_refresh_keep(&p);
+        keep_both(54, 0);
+        keep_both(10, 0);
+        keep_both(17, 0);
+        assert(p.fault == SP_OK);
+    }
+}
+
 int main(void)
 {
     basic(); union_and_explicit(); modes_and_radii(); fallback_arguments_and_state5();
@@ -653,6 +766,7 @@ int main(void)
     }
     solo_empty_and_next_iteration();
     callback_and_batch_failures();
+    batch_return_keeps();
     printf("provider checks passed; caller-owned storage=%lu bytes\n", (unsigned long)sp_storage_size());
     return 0;
 }

@@ -65,7 +65,7 @@ static int enumerated(const su_actor *a, uint32_t w, uint32_t h,
     return square(a, w, h, x, z);
 }
 
-static int keep(const su_actor *a, const su_cell *c, int32_t x, int32_t z)
+int su_p2_keeps(const su_actor *a, const su_cell *c, int32_t x, int32_t z)
 {
     int64_t r, dx, dz;
     if (!a->active) return 0;
@@ -148,7 +148,7 @@ su_status su_plan(const su_input *in, su_workspace *w, su_output *out)
                 w->candidates[i] |= (uint8_t)(1u << j);
         if (w->candidates[i] && ++candidates > in->max_candidates)
             return SU_CAPACITY;
-        if (keep(&in->actors[1], &in->cells[i], x, z))
+        if (su_p2_keeps(&in->actors[1], &in->cells[i], x, z))
             w->staged.keep_p2[i] = SU_KEEP_BOTH;
     }
     for (i = 0; i < n; ++i) {

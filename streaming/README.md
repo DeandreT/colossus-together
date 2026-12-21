@@ -83,8 +83,12 @@ test `-R <= cell-rounded < R` exactly represents the researched native
 path, without executing load/fog code.
 
 The provider must refresh before the next keep decision after a possibly
-suspended batch returns, even in solo P1. It re-reads active P2 and retains
-both pre-batch and refreshed interests through that iteration. A keep decision
+suspended batch returns, even in solo P1. The provider samples active P2
+after each verified batch return, including the last, without changing the
+admitted selection or calling policy or admission again. The explicit refresh
+re-reads P2 and unions pre-batch, batch-return and refreshed interests for
+that iteration. Only sampled positions are covered. A failed boundary check
+stops dispatch and holds all records. A keep decision
 without the required refresh holds all records and sets sticky
 `SP_NO_ITERATION`. Size caller-owned provider storage with `sp_storage_size()`
 or `sizeof(sp_provider)` for the current build and align it to 16 bytes.
