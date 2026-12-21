@@ -44,9 +44,53 @@ static rb_result validate(rb_bank *b) {
     }
     return RB_OK;
 }
+
+static void sift_extent(rb_union *entries, uint32_t root, uint32_t count) {
+    rb_extent e = entries[root].extent;
+    while (root < count / 2u) {
+        uint32_t child = root * 2u + 1u;
+        if (child + 1u < count &&
+            entries[child].extent.address < entries[child + 1u].extent.address)
+            ++child;
+        if (e.address >= entries[child].extent.address) break;
+        entries[root].extent = entries[child].extent;
+        root = child;
+    }
+    entries[root].extent = e;
+}
+
+static void sort_extents(rb_union *entries, const rb_range *ranges, uint32_t count) {
+    uint32_t i, shifts = 0;
+    /* At most 496 shifts for 32 entries; never heap-sort these small lists. */
+    const uint32_t budget = count <= 32u ? 496u : 4u * count;
+    for (i = 0; i < count; ++i) {
+        rb_extent e = {ranges[i].address, ranges[i].size};
+        uint32_t j = i;
+        while (j && entries[j - 1].extent.address > e.address) {
+            entries[j].extent = entries[j - 1].extent;
+            --j;
+        }
+        entries[j].extent = e;
+        /* Keep cheap insertion for low disorder. Finish the current insert
+         * before switching, so the prefix contains every extent once. */
+        if (j != i && (shifts += i - j) > budget) break;
+    }
+    if (i == count || i + 1u == count) return;
+    for (++i; i < count; ++i)
+        entries[i].extent = (rb_extent){ranges[i].address, ranges[i].size};
+    /* Sort only extents; equal starts coalesce to the same maximal end. */
+    for (i = count / 2u; i; --i) sift_extent(entries, i - 1u, count);
+    for (i = count - 1u; i; --i) {
+        rb_extent largest = entries[0].extent;
+        entries[0].extent = entries[i].extent;
+        entries[i].extent = largest;
+        sift_extent(entries, 0, i);
+    }
+}
+
 rb_result rb_init(rb_bank *b, rb_workspace *w, const rb_config *c,
                   const rb_range *r, uint32_t count) {
-    uint32_t i, j;
+    uint32_t i;
     rb_result result;
     if (!b) return RB_ARGUMENT;
     /* Caller must supply distinct, valid objects; detect aliases before writes. */
@@ -82,15 +126,7 @@ rb_result rb_init(rb_bank *b, rb_workspace *w, const rb_config *c,
     }
     result = validate(b);
     if (result != RB_OK) return fail(b, result);
-    /* Insertion-sort extents only; original identity records stay intact. */
-    for (i = 0; i < count; ++i) {
-        rb_extent e = { r[i].address, r[i].size };
-        j = i;
-        while (j && w->merged[j - 1].extent.address > e.address) {
-            w->merged[j].extent = w->merged[j - 1].extent; --j;
-        }
-        w->merged[j].extent = e;
-    }
+    sort_extents(w->merged, r, count);
     for (i = 0; i < count; ++i) {
         rb_extent e = w->merged[i].extent;
         if (b->union_count) {

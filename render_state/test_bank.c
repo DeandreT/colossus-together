@@ -247,8 +247,32 @@ static void max_ranges(void) {
     assert(f.bank.union_count == 1 && f.bank.bytes == 40);
     assert(rb_begin_frame(&f.bank) == RB_OK && f.reads == 1);
 }
+static void mixed_ranges(void) {
+    static rb_range many[RB_MAX_RANGES];
+    const uint32_t count = RB_MAX_RANGES - 1;
+    setup();
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t slot = (31u - i % 32u) ^ (i / 32u % 4u);
+        uint32_t address = 64u + (slot % 16u) * 8u + (slot >= 16u ? 192u : 0u);
+        many[i] = (rb_range){address, slot % 16u == 15u ? 8u : 12u, i + 1, i + 101};
+    }
+    assert(rb_init(&f.bank, &f.workspace, &f.config, many, count) == RB_OK);
+    assert(memcmp(f.workspace.original, many, count * sizeof *many) == 0);
+    assert(f.bank.union_count == 2 && f.bank.bytes == 256);
+    for (uint32_t i = 0; i < 2; ++i) {
+        assert(f.workspace.merged[i].extent.address == 64 + i * 192 &&
+               f.workspace.merged[i].extent.size == 128 &&
+               f.workspace.merged[i].offset == i * 128);
+    }
+    assert(f.owners == 2u * count);
+    assert(rb_begin_frame(&f.bank) == RB_OK && rb_capture_p1(&f.bank) == RB_OK);
+    f.dead = (int)count; /* Late identity check, on bytes shared with earlier owners. */
+    assert(rb_restore_base(&f.bank) == RB_OWNER && !f.writes);
+    assert(f.owners == 5u * count);
+}
 int main(void) {
     success(); dead_owner(); fences(); invalid(); wrong_order(); uncertain(); max_ranges();
+    mixed_ranges();
     printf("ok: workspace=%zu bank=%zu max_ranges=%u union_bytes=80\n",
            sizeof(rb_workspace), sizeof(rb_bank), RB_MAX_RANGES);
     return 0;
