@@ -96,3 +96,27 @@ fall back, or retry uncertain begun work. Keep storage through the
 last reader and start subsequent draws with a fresh nonempty GIFtag
 and fresh vertex attributes. This only encodes bytes; it does not
 activate rendering or establish live or hidden state.
+
+### Optional active-split target group
+
+`hud_target_group_take` packages target setup, the CT32 HUD payload, and
+saved target restoration in one tag. Prepare in the actual active LOCAL
+split draw and forward both `chain_dc` calls and every `begin`/`reg`/`end`
+event in order. At the verified drain, independently attest the current
+frame, identity, view, actor, DC, context, and offsets. The 512-pitch
+layout needs two adjacent 56-page CT32 color halves and two separate
+56-page Z32 halves, all disjoint and owned through use.
+
+Supply current execution-position HUD state and exact, legal full
+`FRAME`, `ZBUF`, `XYOFFSET`, and `SCISSOR` words for restoring the selected
+context. Use canonical CT32/Z32 wire words: Z32 uses wire PSM 0, not
+PCSX2's internal `0x30`. A matching tuple cannot establish actual live
+allocation or freshness. A wholly omitted optional fill looks absent;
+the caller must guarantee complete forwarding.
+
+Reserve up to 42 quadwords at a serialized empty primitive boundary
+without competing access. Keep the whole pass private until validated,
+then use the exact positive length once and retain storage through the
+last read. A missing snapshot skips; failed begun work holds the pass
+without exposure, fallback or retry. Later draws need a fresh nonempty
+tag and fresh vertex attributes. This only encodes bytes.

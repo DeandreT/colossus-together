@@ -2,19 +2,27 @@
 #include "hud_packet.h"
 #include "hud_extra_restore.h"
 #include "hud_ct32.h"
+#include "hud_target_group.h"
 
 #include <math.h>
 
 typedef struct { uint64_t id, value; } HudTestRegister;
 typedef struct { HudTestRegister data[23]; unsigned count; } HudTestStream;
 typedef struct { HudVitals vitals; unsigned hp, grip, ready; } HudTestCase;
-enum HudCt32Test { CT32_OFF, CT32_VALID, CT32_SHORT, CT32_NO_PROOF, CT32_OFFSET, CT32_SHADOW };
+enum HudCt32Test {
+    CT32_OFF, CT32_VALID, CT32_SHORT, CT32_NO_PROOF, CT32_OFFSET, CT32_SHADOW,
+    TARGET_VALID, TARGET_SHORT, TARGET_STALE, TARGET_WRONG_CONTEXT,
+};
+enum { HUD_TEST_TARGET_BYTES = (HUD_TARGET_GROUP_MAX_QWORDS + 2) * HUD_PACKET_QWORD_BYTES };
 typedef struct {
     Fixture base;
     HudTestCase cases[2];
     HudTestStream expect;
     HudPacketWriter writer;
     _Alignas(16) uint8_t backing[(HUD_CT32_MAX_QWORDS + 2) * HUD_PACKET_QWORD_BYTES];
+    HudTargetGroup target;
+    _Alignas(16) uint8_t target_bytes[2][HUD_TEST_TARGET_BYTES];
+    uint8_t first_target[HUD_TEST_TARGET_BYTES];
     unsigned caps[2], regs[2], snapshots[2], chains[2], packets[2], refuse;
     const unsigned *contexts;
     const HudExtraShadow *const *shadows;
@@ -110,7 +118,12 @@ static void hud_test_chain(uint32_t address)
     const unsigned view = f->base.words[0x14c / 4];
     const unsigned step = f->chains[view]++;
     assert(step < 2 && f->regs[view] == (step ? f->expect.count : 0u));
-    hud_test_tag_clear(f->backing + 16);
+    if (f->ct32 >= TARGET_VALID) {
+        hud_test_tag_clear(f->target_bytes[view] + 16);
+        hud_target_group_chain(&f->target, address);
+    } else {
+        hud_test_tag_clear(f->backing + 16);
+    }
     chain(address);
 }
 
@@ -119,7 +132,8 @@ static void hud_test_begin(void)
     HudTestFixture *f = (HudTestFixture *)drawing;
     assert(f->chains[f->base.words[0x14c / 4]] == 1);
     begin();
-    hud_packet_begin(&f->writer);
+    if (f->ct32 >= TARGET_VALID) hud_target_group_begin(&f->target);
+    else hud_packet_begin(&f->writer);
 }
 
 static void hud_test_reg(uint64_t id, uint64_t value)
@@ -129,13 +143,15 @@ static void hud_test_reg(uint64_t id, uint64_t value)
     const unsigned i = f->regs[view]++;
     reg(id, value);
     assert(i < f->expect.count && id == f->expect.data[i].id && value == f->expect.data[i].value);
-    hud_packet_reg(&f->writer, id, value);
+    if (f->ct32 >= TARGET_VALID) hud_target_group_reg(&f->target, id, value);
+    else hud_packet_reg(&f->writer, id, value);
 }
 
 static void hud_test_end(void)
 {
     HudTestFixture *f = (HudTestFixture *)drawing;
-    hud_packet_end(&f->writer);
+    if (f->ct32 >= TARGET_VALID) hud_target_group_end(&f->target);
+    else hud_packet_end(&f->writer);
     end();
 }
 
@@ -146,9 +162,19 @@ static int hud_test_draw(void *user, const LateHudFrame *frame, uint32_t incomin
     assert(draw_view(user, frame, incoming, view, out));
     assert(out->origin == LATE_HUD_ORIGIN_LOCAL && f->base.words[0x14 / 4] == 512 &&
            f->base.words[0x18 / 4] == 448);
+    f->expect = hud_test_expected(view, f->cases[view].hp, f->cases[view].grip);
+    if (f->ct32 >= TARGET_VALID) {
+        uint8_t *area = f->target_bytes[view];
+        const unsigned capacity = f->expect.count + 1 + HUD_CT32_EXTRA_QWORDS + 8 -
+                                  (view == 1 && f->ct32 == TARGET_SHORT);
+        f->caps[view] = capacity;
+        memset(area, 0xa5, sizeof f->target_bytes[view]);
+        assert(hud_target_group_prepare(&f->target, area + 16, capacity, out,
+                                        dc[view][0x60 / 4], dc[view][0x64 / 4]));
+        return 1;
+    }
     uint8_t *packet = f->backing + 16;
     memset(packet + 16, 0xa5, sizeof f->backing - 32);
-    f->expect = hud_test_expected(view, f->cases[view].hp, f->cases[view].grip);
     unsigned capacity = f->expect.count + 1;
     if (f->ct32) capacity += HUD_CT32_EXTRA_QWORDS;
     if (view == 1 && (f->refuse || f->ct32 == CT32_SHORT)) --capacity;
@@ -254,6 +280,97 @@ static int hud_test_ct32_drain(HudTestFixture *f, unsigned index, unsigned conte
     return words >= 0;
 }
 
+static int hud_test_target_drain(HudTestFixture *f, const LateHudView *view,
+                                 unsigned context, int hide)
+{
+    const unsigned index = view->view;
+    const enum HudCt32Test fault = index ? f->ct32 : TARGET_VALID;
+    const HudTargetBinding binding = {view->frame_id, view->identity_gen, index, view->actor, view->dc};
+    const HudExtraShadow shadow = {
+        .test = 0x60021, .alpha = UINT64_C(0x3000000064), .colclamp = 0,
+        .effective_prim = context == 1 ? 0x206 : 0x006, .prmodecont = 0,
+        .rgbaq = index ? UINT64_C(0xbf00000011223344) : UINT64_C(0x4000000044332211),
+        .context = context,
+    };
+    HudTargetProof proof = {
+        binding, {&shadow, context, 1, 2 + index, dc[index][0x60 / 4], dc[index][0x64 / 4]},
+        {40, 96}, {240, 360},
+    };
+    HudSavedTargets saved = {
+        .binding = binding, .context = context,
+        .frame = UINT64_C(0x5500aa00000a0180) + index,
+        .zbuf = UINT64_C(0x1000001c0) + index,
+        .xyoffset = UINT64_C(0x443300001188) + index,
+        .scissor = UINT64_C(0x00c8000b01e00009),
+    };
+    if (fault == TARGET_STALE) --proof.binding.frame_id;
+    if (fault == TARGET_WRONG_CONTEXT) saved.context = 3 - context;
+    const uint8_t *area = f->target_bytes[index];
+    const uint8_t *packet = area + 16;
+    hud_test_tag_clear(packet);
+    hud_test_tag_clear(packet + 64);
+    if (!hide) hud_test_payload(packet + 64, &f->expect);
+    const int words = hud_target_group_take(&f->target, view, hide ? NULL : &proof,
+                                            hide ? NULL : &saved);
+    if (hide || fault != TARGET_VALID) {
+        assert(words == (hide ? 0 : -1));
+        if (fault == TARGET_SHORT) {
+            assert(index == 1 && f->caps[index] == 41);
+            /* The inner CT32 take encoded its prefix before the outer hold. */
+            hud_test_bytes(packet + 88, 0x49);
+            hud_test_bytes(packet + 104, 0x22);
+        }
+        hud_test_tag_clear(packet);
+        hud_test_tag_clear(packet + 64);
+        hud_test_canary(area, 32, 80); /* No outer setup on a skip or hold. */
+        if (hide) hud_test_canary(area, 96, sizeof f->target_bytes[index]);
+    } else {
+        const HudTestStream expected = hud_test_selected(f->expect, context);
+        const unsigned bank = context - 1;
+        const unsigned total = expected.count + 19;
+        assert(words == (int)total && total == f->caps[index]);
+        const HudTestRegister setup_words[] = {
+            {0x0e, UINT64_C(0x1000000000008000) + total - 1},
+            {0x4c + bank, UINT64_C(0xff00000000080000) + proof.color_page[index]},
+            {0x4e + bank, UINT64_C(0x100000000) + proof.depth_page[index]},
+            {0x18 + bank, ((uint64_t)proof.hud.offset_y << 32) | proof.hud.offset_x},
+            {0x40 + bank, UINT64_C(0x00df000001ff0000)},
+            {0x49, 0}, {0x22, 0},
+        };
+        const HudTestRegister restored[] = {
+            {0x4c + bank, saved.frame}, {0x4e + bank, saved.zbuf},
+            {0x18 + bank, saved.xyoffset}, {0x40 + bank, saved.scissor},
+        };
+        for (unsigned i = 0; i < sizeof setup_words / sizeof setup_words[0]; ++i) {
+            hud_test_bytes(packet + 16 * i, setup_words[i].value);
+            hud_test_bytes(packet + 16 * i + 8, setup_words[i].id);
+        }
+        hud_test_payload(packet + 96, &expected);
+        const uint8_t *tail = packet + 16 * (7 + expected.count);
+        hud_test_bytes(tail, 1);
+        hud_test_bytes(tail + 8, 0x49);
+        hud_test_bytes(tail + 16, proof.hud.scanmsk);
+        hud_test_bytes(tail + 24, 0x22);
+        hud_test_restore_words(tail + 32, context, &shadow);
+        for (unsigned i = 0; i < sizeof restored / sizeof restored[0]; ++i) {
+            const uint8_t *entry = packet + 16 * (total - 4 + i);
+            hud_test_bytes(entry, restored[i].value);
+            hud_test_bytes(entry + 8, restored[i].id);
+        }
+        f->packets[index] = total; /* Remains private until the frame passes. */
+    }
+    uint8_t before[sizeof f->target_bytes[index]];
+    memcpy(before, area, sizeof before);
+    assert(hud_target_group_take(&f->target, view, &proof, &saved) == -1);
+    assert(memcmp(before, area, sizeof before) == 0);
+    if (index) assert(memcmp(f->first_target, f->target_bytes[0], sizeof before) == 0);
+    else memcpy(f->first_target, area, sizeof before);
+    hud_test_canary(area, 0, 16);
+    hud_test_canary(area, 16 * (1 + f->caps[index]), sizeof before);
+    assert(drain_view(f, view));
+    return words >= 0;
+}
+
 static int hud_test_drain(void *user, const LateHudView *view)
 {
     HudTestFixture *f = user;
@@ -265,6 +382,7 @@ static int hud_test_drain(void *user, const LateHudView *view)
     const uint8_t *packet = f->backing + 16;
     assert(index < 2 && f->snapshots[index] == 1 && f->base.layer == 7 && !f->base.builder);
     assert(f->chains[index] == (hide ? 0u : 2u));
+    if (f->ct32 >= TARGET_VALID) return hud_test_target_drain(f, view, context, hide);
     hud_test_tag_clear(packet);
     if (f->contexts && !hide) hud_test_payload(packet, &f->expect);
     if (f->ct32) {
@@ -491,6 +609,12 @@ static void hud_packet_cases(void)
     hud_test_group_with_ct32(tests[0][0], tests[0][1], 0, c21, NULL, 0, CT32_VALID);
     hud_test_group_with_ct32(tests[7][0], tests[8][1], 0, c12, NULL, 0, CT32_VALID);
     for (enum HudCt32Test defect = CT32_SHORT; defect <= CT32_SHADOW; ++defect)
+        hud_test_group_with_ct32(tests[6][0], tests[6][1], 0, c12, NULL, 1, defect);
+    hud_test_group_with_ct32(tests[1][0], tests[1][1], 0, c12, NULL, 0, TARGET_VALID);
+    hud_test_group_with_ct32(tests[0][0], tests[0][1], 0, c21, NULL, 0, TARGET_VALID);
+    hud_test_group_with_ct32(tests[4][0], tests[4][1], 0, c21, NULL, 0, TARGET_VALID);
+    hud_test_group_with_ct32(tests[4][0], tests[8][1], 0, c12, NULL, 0, TARGET_VALID);
+    for (enum HudCt32Test defect = TARGET_SHORT; defect <= TARGET_WRONG_CONTEXT; ++defect)
         hud_test_group_with_ct32(tests[6][0], tests[6][1], 0, c12, NULL, 1, defect);
     for (unsigned view = 0; view < 2; ++view) {
         dc[view][0x60 / 4] = offsets[view][0];
