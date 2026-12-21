@@ -62,6 +62,10 @@
  * are not proof of mapping, type, lifetime or exclusive ownership. Host tests
  * must supply BOTH callbacks. Configured regions must not overlap game objects,
  * P1 work/state or any unrelated storage; init checks pairwise mod-region overlap.
+ * The minimum checked view extent is [0, 0x1d4), including the renderer-owned
+ * fullscreen shadow-restoration flag at +0x1d0. The bridge does not access
+ * that flag. This minimum does not establish ownership or availability of
+ * any storage after it.
  *
  * Compile alongside lifecycle.c using PS2 EE GCC:
  * -std=c11 -O2 -ffreestanding -fno-builtin -mabi=eabi -mlong32 -mgp64

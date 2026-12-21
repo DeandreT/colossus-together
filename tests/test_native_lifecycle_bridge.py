@@ -361,6 +361,28 @@ int main(int argc, char **argv) {
         cfg.view = V; cfg.read32 = NULL;
         assert(!nl_bridge_init(&fresh, &cfg, 9));
         }
+    } else if (!strcmp(argv[1], "view_extent")) {
+        const uint32_t aliases[] = {0, 0x80000000u, 0xa0000000u};
+        setup(0);
+        const uint32_t init_reads = reads, init_writes = writes;
+        for (size_t v = 0; v < sizeof(aliases) / sizeof(aliases[0]); ++v) {
+            for (size_t r = 0; r < sizeof(aliases) / sizeof(aliases[0]); ++r) {
+                NLBridge fresh = {0};
+                cfg.view = V | aliases[v];
+                cfg.routing = (V + 0x1d0u) | aliases[r];
+                assert(!nl_bridge_init(&fresh, &cfg, 9) && !fresh.initialized);
+                /* Abstract adjacency only; no placement or ownership claim. */
+                cfg.routing = (V + 0x1d4u) | aliases[r];
+                assert(nl_bridge_init(&fresh, &cfg, 9));
+            }
+            NLBridge edge = {0};
+            cfg.routing = INPUT;
+            cfg.view = (0x02000000u - 0x1d0u) | aliases[v];
+            assert(!nl_bridge_init(&edge, &cfg, 9) && !edge.initialized);
+            cfg.view = (0x02000000u - 0x1d4u) | aliases[v];
+            assert(nl_bridge_init(&edge, &cfg, 9));
+        }
+        assert(reads == init_reads && writes == init_writes);
     } else if (!strcmp(argv[1], "p1_freed")) {
         setup(0); publish();
         assert(nl_bridge_mark_final_free(&bridge, RAW1) == 1);
@@ -556,6 +578,7 @@ class NativeLifecycleBridgeTests(unittest.TestCase):
             "independent_generations",
             "overflow",
             "guards",
+            "view_extent",
             "io_failure",
             "p1_freed",
             "canonical_adopt",
