@@ -1218,6 +1218,7 @@ static void oracle_cases(void)
 #include "test_scheduler_slots.inc"
 
 #include "test_staged_intervals.inc"
+#include "test_hud_packet.inc"
 
 int main(int argc, char **argv)
 {
@@ -1248,6 +1249,7 @@ int main(int argc, char **argv)
         empty_copy_read_failures();
         later_unavailable_reads();
         mst_test_cases();
+        hud_packet_cases();
         ordinary();
         restoration();
         missing_bank_proof_after_restore();
@@ -1274,6 +1276,7 @@ int main(int argc, char **argv)
     (void)empty_copy_read_failures;
     (void)later_unavailable_reads;
     (void)mst_test_cases;
+    (void)hud_packet_cases;
     (void)ordinary;
     (void)restoration;
     (void)missing_bank_proof_after_restore;

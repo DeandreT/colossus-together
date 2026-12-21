@@ -34,3 +34,22 @@ origins, mismatches before any callback, and the frame, view and bank guards.
 It uses a fresh low-address mapping for the helper's 32-bit DC field. The
 component has no runtime wiring; the tests do not attest live origin,
 publication, current identity, graphics completion or surface lifetime.
+
+## Optional local HUD packet writer
+
+Prepare a separate writer and aligned storage for each view attempt with
+the current LOCAL 512×224 DC offsets. Keep one stable binding that forwards
+the actual complete `begin`/`reg`/`end` stream in order. The writer cannot
+detect an omitted whole optional fill. It encodes the helper's variable
+health and grip bars and per-player indicators, including exhausted grip.
+
+Defer `chain_dc` into one private group in this order: full DC setup,
+reserved HUD, full DC restoration. Never issue from either chain callback
+or move HUD past restoration. At the verified drain, take the packet
+exactly once and set its actual length in place before exposing the group.
+A positive length includes the GIF tag: P1 uses 15/18/21 quadwords and
+P2 uses 18/21/24. No snapshot is a normal skip. A transport failure
+withholds the whole group and fails the pass through drain.
+
+Reuse storage only after the last reader. The writer issues nothing and
+does not establish authority, lifetime or completion.
