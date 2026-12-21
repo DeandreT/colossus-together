@@ -10,8 +10,11 @@ Changed private cards/settings deliberately fail validation and remain intact.
 Sources must be stable while preparing. Symlinks are rejected, including parent
 components. Configured source folders outside source_root need explicit
 ``allowed_source_dirs`` approval; approval permits reads, never source writes.
-Only a selected serial's game settings are copied. This is a profile preparer,
-not a mod installer, launcher, or guarantee of safe in-game qualification.
+Only a selected serial's game settings and their named controller profiles are
+copied, even when copying shared settings is disabled. Named profiles keep
+alternate bindings verbatim. Shared and game INIs still reject repeated keys;
+inline SDL support is limited to single standard Pad1/Pad2 bindings.
+This is a profile preparer, not a mod installer or launcher.
 """
 
 import argparse
@@ -85,6 +88,160 @@ def _hash(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def _ini_name(name):
+    # PCSX2's Linux SimpleIni comparator folds ASCII, not Unicode ligatures.
+    return name.lower() if name.isascii() else name
+
+
+# PCSX2 v2.8.2 stores emulated DualShock2 keys separately from SDL input names.
+_PAD_BINDING = re.compile(
+    r"up|right|down|left|triangle|circle|cross|square|select|start|analog|pressure"
+    r"|[lr](?:[1-3]|up|right|down|left)"
+)
+_SDL_BUTTONS = (
+    r"Face(?:South|East|West|North)|Back|Guide|Start|(?:Left|Right)(?:Stick|Shoulder)"
+    r"|DPad(?:Up|Down|Left|Right)|Misc[1-6]|Paddle[1-4]|Touchpad"
+)
+_SDL_AXIS = r"(?:Left|Right)(?:X|Y|Trigger)"
+_INLINE_SDL = re.compile(rf"SDL-[0-9]+/(?:{_SDL_BUTTONS}|[+-]{_SDL_AXIS})")
+_INLINE_SDL_MOTOR = re.compile(r"SDL-[0-9]+/(?:LargeMotor|SmallMotor|Haptic)")
+_KEYBOARD = r"Keyboard/[A-Za-z0-9_]+"
+_PROFILE_BINDING = re.compile(
+    rf"{_KEYBOARD}|Pointer-[0-9]+/(?:(?:Left|Right|Middle)Button|Button[0-9]+"
+    rf"|(?:X|Y|WheelX|WheelY)[+-])|SDL-[0-9]+/(?:{_SDL_BUTTONS}|[ABXY]"
+    rf"|(?:[+-]|Full){_SDL_AXIS}|(?:[+-]|Full)(?:Joy)?Axis[0-9]+~?"
+    r"|(?:Joy)?Button[0-9]+|Hat[0-9]+(?:North|East|South|West)|LargeMotor|SmallMotor|Haptic)"
+)
+
+
+def _game_input_profile(game):
+    """Validate selected game settings and return the exact profile filename."""
+    profile_name = None
+    bindings = set()
+    path_error = "Selected game settings contain paths; explicit migration required"
+    for source_section in game.sections():
+        if "]" in source_section or not source_section.isprintable():
+            raise ProfileError("Malformed selected game settings section")
+        section = _ini_name(source_section.strip(" \t"))
+        if section == "folders":
+            raise ProfileError(path_error)
+        for key, value in game.items(source_section):
+            if (
+                key.startswith("[")
+                or not key.isprintable()
+                or (value and not value.isprintable())
+            ):
+                raise ProfileError(f"Malformed selected game setting: {section}/{key}")
+            key = _ini_name(key)
+            if (section, key) == ("emucore", "inputprofilename"):
+                if profile_name is not None:
+                    raise ProfileError("Ambiguous selected game InputProfileName")
+                profile_name = value
+                continue
+            pad_binding = re.fullmatch(r"pad[1-8]", section) and _PAD_BINDING.fullmatch(
+                key
+            )
+            pad_motor = section in ("pad1", "pad2") and key in (
+                "largemotor",
+                "smallmotor",
+            )
+            if pad_binding or pad_motor or section == "hotkeys":
+                if (section, key) in bindings:
+                    raise ProfileError(
+                        f"Repeated selected game binding: {section}/{key}"
+                    )
+                bindings.add((section, key))
+                if not value:
+                    continue
+                if pad_motor:
+                    if _INLINE_SDL_MOTOR.fullmatch(value):
+                        continue
+                elif all(
+                    re.fullmatch(_KEYBOARD, part.strip()) for part in value.split("&")
+                ):
+                    continue
+                if (
+                    pad_binding
+                    and section in ("pad1", "pad2")
+                    and _INLINE_SDL.fullmatch(value)
+                ):
+                    continue
+                raise ProfileError(
+                    f"Unsupported selected game binding: {section}/{key}"
+                )
+            if "/" in value or "\\" in value:
+                raise ProfileError(path_error)
+
+    if not profile_name:
+        return None
+    if profile_name in (".", "..") or any(
+        char in '/\\:*?"<>|' or not char.isprintable() for char in profile_name
+    ):
+        raise ProfileError(f"Unsafe selected game InputProfileName: {profile_name!r}")
+    return f"{profile_name}.ini"
+
+
+def _validate_input_profile(data, filename):
+    # Inspect every assignment, including repeated ones. A dictionary parser
+    # would hide earlier values; the validated original bytes are copied.
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeError as exc:
+        raise ProfileError(f"Invalid input profile encoding: {filename}") from exc
+    if any(not char.isprintable() and char not in "\t\r\n" for char in text):
+        raise ProfileError(f"Invalid input profile characters: {filename}")
+
+    section = ""
+    for number, raw in enumerate(text.splitlines(), 1):
+        location = f"{filename}:{number}"
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        header = re.fullmatch(r"\[[ \t]*([A-Za-z0-9]+)[ \t]*\]", line)
+        if header:
+            section = header[1].casefold()
+            if re.fullmatch(
+                r"pad[1-8]?|inputsources|sdlextra|hotkeys|usb[12]", section
+            ):
+                continue
+            raise ProfileError(f"Unsupported input profile section: {location}")
+        key, separator, value = line.partition("=")
+        key, value = _ini_name(key.strip()), value.strip()
+        if (
+            not section
+            or not separator
+            or not re.fullmatch(r"[a-z0-9_]+", key)
+            or value.startswith("<<<")
+        ):
+            raise ProfileError(f"Malformed input profile: {location}")
+        # PCSX2's profile editor also copies the default disconnected USB ports.
+        if section in ("usb1", "usb2"):
+            if (key, value) != ("type", "None"):
+                raise ProfileError(f"Unsupported USB input profile setting: {location}")
+            continue
+        binding = section == "hotkeys" or (
+            re.fullmatch(r"pad[1-8]", section)
+            and (
+                _PAD_BINDING.fullmatch(key)
+                or re.fullmatch(r"macro[0-9]+|(?:large|small)motor", key)
+            )
+        )
+        if binding and (
+            not value
+            or all(
+                _PROFILE_BINDING.fullmatch(part.strip()) for part in value.split("&")
+            )
+        ):
+            continue
+        if (
+            binding
+            or "/" in value
+            or "\\" in value
+            or key.endswith(("path", "folder", "directory", "file", "filename"))
+        ):
+            raise ProfileError(f"Unsafe or invalid input profile value: {location}")
+
+
 def prepare_profile(
     source_root,
     destination_parent,
@@ -147,17 +304,28 @@ def prepare_profile(
         "cheatsws": "cheats_ws",
         "cheatsni": "cheats_ni",
     }
-    for key, value in (
-        original.items("Folders") if original.has_section("Folders") else ()
-    ):
+    folder_sections = [
+        section
+        for section in original.sections()
+        if _ini_name(section.strip(" \t")) == "folders"
+    ]
+    if len(folder_sections) > 1:
+        raise ProfileError("Ambiguous source Folders sections")
+    folder_section = folder_sections[0] if folder_sections else None
+    if folder_section and folder_section != "Folders":
+        config.remove_section(folder_section)
+    for key, value in original.items(folder_section) if folder_section else ():
         if not re.fullmatch(r"[A-Za-z0-9_-]+", key):
             raise ProfileError(f"Unsafe folder key: {key}")
-        folders[key.casefold()] = (
+        folded_key = key.casefold()
+        if folded_key in folders:
+            raise ProfileError(f"Ambiguous source folder key: {key}")
+        folders[folded_key] = (
             _resolve(value, root, allowed)
-            if value.strip()
-            else root / canonical.get(key.casefold(), key.lower())
+            if value.strip() or folded_key == "inputprofiles"
+            else root / canonical.get(folded_key, folded_key)
         )
-        target = canonical.get(key.casefold(), key.lower())
+        target = canonical.get(folded_key, folded_key)
         _set(config, "Folders", key, str(private / target))
     for key, target in {
         "Bios": "bios",
@@ -274,24 +442,23 @@ def prepare_profile(
                 add(Path("inis") / entry.name, _dump(extra))
     if selected_serial:
         game_dir = _path(folders.get("gamesettings", root / "gamesettings"))
+        profile_files = set()
         if game_dir.exists():
             for entry in sorted(game_dir.iterdir()):
-                _path(entry)
                 if re.fullmatch(
                     re.escape(selected_serial) + r"(?:_[0-9A-Fa-f]{8})?\.ini",
                     entry.name,
                 ):
                     game = _ini(read(entry))
-                    if game.has_section("Folders") or any(
-                        "/" in value or "\\" in value
-                        for section in game.sections()
-                        for _, value in game.items(section)
-                        if not value.startswith("Keyboard/")
-                    ):
-                        raise ProfileError(
-                            "Selected game settings contain paths; explicit migration required"
-                        )
+                    filename = _game_input_profile(game)
+                    if filename is not None:
+                        profile_files.add(filename)
                     add(Path("gamesettings") / entry.name, _dump(game))
+        input_dir = folders.get("inputprofiles", root / "inputprofiles")
+        for filename in sorted(profile_files):
+            data = read(input_dir / filename)
+            _validate_input_profile(data, filename)
+            add(Path("inputprofiles") / filename, data)
 
     directories = sorted(
         {
