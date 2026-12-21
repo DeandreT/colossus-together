@@ -39,6 +39,23 @@ MchBuildMode mch_build_mode(const McdState *decision, uint64_t frame_id,
                ? MCH_BUILD_FULLSCREEN : MCH_BUILD_UNKNOWN;
 }
 
+int mch_split_draw_copy_clear(const MchState *state, const McdState *decision,
+                              uint64_t frame_id, uint32_t lifecycle_published,
+                              uint64_t identity_gen, const MchSubmission *prior)
+{
+    if (!state || !decision || !frame_id || frame_id == UINT64_MAX ||
+        state->phase != MCH_EMPTY || state->issued_lease_id ||
+        decision->phase != MCD_PHASE_RENDERING ||
+        mch_build_mode(decision, frame_id, lifecycle_published, identity_gen) != MCH_BUILD_SPLIT)
+        return 0;
+    if (!prior) return !state->last_submitted_frame && !state->last_attempt_id;
+    return prior != &state->record && state->last_submitted_frame &&
+           prior->identity_gen <= identity_gen &&
+           prior->frame_id == frame_id - 1u && prior->frame_id == state->last_submitted_frame &&
+           prior->submission_id == state->last_attempt_id &&
+           same_submission(prior, &state->record);
+}
+
 MchStatus mch_reserve_submission(MchState *state, const McdState *decision,
                                  uint32_t lifecycle_published,
                                  const MchSubmission *candidate)

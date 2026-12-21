@@ -63,6 +63,21 @@ release remains governed separately by GPU and CPU ownership.
 
 ## Retained copy geometry
 
+When intentionally reusing the preceding source pages, call
+`mch_split_draw_copy_clear` inside **both** actual split scene draws before any
+writes. It checks the consumed, published split decision for the current frame
+and the cleared sequence for the immediately preceding submission. Supply a
+separate record frozen from that exact successful submission; passing the
+mutable handoff record is not evidence. `NULL` is only for initial quiescence
+with no prior attempt or submission. Issuance, uncertain completion, and proved
+non-submission do not clear the gate. A completed fullscreen or fade-only
+prior is allowed, as is a new current identity that has not regressed.
+
+This is a repeatable numeric check. The caller must use the same live serialized
+handoff/decision pair, verify current bindings and no intervening work, and
+independently establish the actual lease, last source read, allocation, and
+fresh scanout exclusion. It does not replace checked packets or grant rights.
+
 Freeze a `CopySurface` with the finalized submission. Its layout ID must
 identify immutable geometry and format from reservation through the copy;
 assign a different ID if the geometry changes. Use `copy_layout_plan` after

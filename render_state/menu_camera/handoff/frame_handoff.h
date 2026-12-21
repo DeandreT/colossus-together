@@ -110,6 +110,16 @@ typedef enum {
 MchBuildMode mch_build_mode(const McdState *decision, uint64_t frame_id,
                             uint32_t lifecycle_published, uint64_t identity_gen);
 
+/* Optional numeric gate inside each actual split draw, before reusing prior
+ * source pages. Repeatable; no state change. Pass a separate frozen, actually
+ * submitted prior (never &state->record), or NULL only at initial quiescence.
+ * Caller verifies the live serialized state/decision pair and current bindings,
+ * no intervening work, the actual copy lease and last read, allocation and
+ * fresh scanout exclusion. This grants no rights and checks no packet bytes. */
+int mch_split_draw_copy_clear(const MchState *, const McdState *, uint64_t frame_id,
+                              uint32_t lifecycle_published, uint64_t identity_gen,
+                              const MchSubmission *prior);
+
 /* Reserve before the actual ordinary-path submission, after final packets and
  * source layout are known. Only a finished scene or an attested fade-only
  * output for a skipped scene may be reserved. Sample candidate.identity_gen
