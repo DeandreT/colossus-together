@@ -27,6 +27,10 @@ typedef enum {
     SP_BATCH, SP_NO_ITERATION, SP_RECORD
 } sp_fault;
 
+typedef enum {
+    SP_ADMISSION_OPEN = 0, SP_ADMISSION_DENIED, SP_ADMISSION_PARTIAL, SP_ADMISSION_RECONCILED
+} sp_admission_state;
+
 /* Resolver returns 1 for a verified snapshot (active is exactly 0/1), 0 for
  * failure. Active means the authoritative registry's ACTIVE phase, with a
  * nonzero verified generation. Actor/phase/generation changes require an
@@ -87,6 +91,9 @@ typedef struct SP_ALIGN {
     su_output plan;
     su_tile tile;
     sp_native_coord native_coords[256] SP_ALIGN;
+    uint32_t keep_stale, prior_keep_valid;
+    uint8_t prior_keep_p2[SU_MAX_CELLS];
+    uint32_t admission_denied; /* sp_admission_state; nonzero holds all records. */
 } sp_provider;
 
 /* Initialization/reset only at an installer-owned quiescent boundary. Faults
@@ -96,7 +103,9 @@ typedef struct SP_ALIGN {
  * reset. The sticky retention barrier is not a normal unlimited hold policy.
  * Already submitted native work is not rolled back by this module. This is not
  * a resource-byte budget, a full-world capacity claim or async op-3 proof.
- * Config/state must be disjoint and the state must have 16-byte alignment. */
+ * Config/state must be disjoint. Allocate sp_storage_size() bytes (or
+ * sizeof(sp_provider) for this build) at 16-byte alignment; do not reuse an
+ * older storage size. */
 int sp_init(sp_provider *, const sp_config *);
 int sp_ee_read(void *, uint32_t, void *, uint32_t);
 size_t sp_storage_size(void);
@@ -105,8 +114,46 @@ void sp_submit(void *, const sp_batch_args *);
 uint32_t sp_predicate(void *, uint32_t x, uint32_t z, uint32_t layer,
                       uint32_t rounded_x, uint32_t rounded_z,
                       uint32_t containing_x, uint32_t containing_z);
+/* After a submit or fallback invokes a possibly suspended batch, refresh
+ * before the next keep decision even in solo P1. Refresh re-reads active
+ * P2. Keep interests from every successful explicit sample, tileless submission,
+ * pre-batch plan and verified batch return survive until the next successful
+ * sp_begin. Skipping a required refresh faults with SP_NO_ITERATION. */
 void sp_refresh_keep(void *);
+/* A zero keep result alone does not authorize releasing any resource. */
 uint32_t sp_keep_record(void *, uint32_t record);
 void sp_fallback(void *);
+
+/* Checked entries invoke decide once on the actual complete nonempty plan,
+ * before opening any batch scope. The plan is borrowed only for this call.
+ * The decision must be synchronous: no yielding, mutation or provider reentry.
+ * Exactly 1 permits dispatch; NULL or any other result holds every record and
+ * blocks both checked and unchecked submission for this iteration. Empty
+ * plans complete as before. Approval is not a reservation or batch completion;
+ * external obligations persist across suspension and any later fault. */
+typedef int (*sp_admit_plan)(void *, const su_output *, uint32_t iteration,
+                             uint32_t width, uint32_t height);
+void sp_submit_checked(void *, const sp_batch_args *, sp_admit_plan, void *user);
+void sp_fallback_checked(void *, sp_admit_plan, void *user);
+
+/* In addition to whole-plan admission, decide on the exact prepared tile
+ * before its batch scope opens. Borrowed tile, synchronous, read-only, no
+ * reentry or yield. last_returned is zero before any successful batch in
+ * this dispatch. Return 1 with current authority, 0 to defer this iteration
+ * before work (also the result of a missing decision); other values fault.
+ * The caller must protect the batch's actual work through suspension. */
+typedef int (*sp_admit_tile)(void *, const su_tile *, uint32_t iteration,
+                             uint32_t last_returned);
+void sp_submit_checked_tiles(void *, const sp_batch_args *, sp_admit_plan, sp_admit_tile, void *user);
+void sp_fallback_checked_tiles(void *, sp_admit_plan, sp_admit_tile, void *user);
+
+/* Serialized owner only. Set accounted to exactly 1 only after independently
+ * reconciling all work issued in this partial iteration through the identified
+ * last verified return. IDs correlate within this initialized provider lifetime
+ * only; discard them on reset/storage reuse. Matching IDs do not prove
+ * reconciliation. Returns 1 on acknowledgment. Hold persists until a successful
+ * sp_begin; the old plan never resumes. Use checked tile dispatch on all opted-in
+ * routes with fresh authority and current native states. */
+int sp_reconcile_partial(void *, uint32_t iteration, uint32_t last_returned, uint32_t accounted);
 
 #endif

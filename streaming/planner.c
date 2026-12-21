@@ -35,8 +35,8 @@ static int listed(const su_actor *a, int32_t x, int32_t z)
     return 0;
 }
 
-static int square(const su_actor *a, uint32_t w, uint32_t h,
-                  int32_t x, int32_t z)
+static void mark_square(uint8_t *candidates, const su_actor *a,
+                        uint32_t width, uint32_t height, uint8_t bit)
 {
     int64_t r = (int64_t)a->near_radius + a->outer_band;
     int64_t xl = (int64_t)a->rounded_x - r;
@@ -45,27 +45,46 @@ static int square(const su_actor *a, uint32_t w, uint32_t h,
     int64_t zr = (int64_t)a->rounded_z + r;
     if (xl < 0) xl = 0;
     if (zl < 0) zl = 0;
-    if (xr > (int64_t)w - 1) xr = (int64_t)w - 1;
-    if (zr > (int64_t)h - 1) zr = (int64_t)h - 1;
+    if (xr > (int64_t)width - 1) xr = (int64_t)width - 1;
+    if (zr > (int64_t)height - 1) zr = (int64_t)height - 1;
     /* Original exclusive upper bound even after clamping to dimension-1. */
-    return x >= xl && x < xr && z >= zl && z < zr;
+    if (xl >= xr || zl >= zr) return;
+    const uint32_t columns = (uint32_t)(xr - xl);
+    for (uint32_t z = (uint32_t)zl; z < (uint32_t)zr; ++z) {
+        uint32_t i = z * width + (uint32_t)xl;
+        const uint32_t end = i + columns;
+        for (; i < end; ++i) candidates[i] |= bit;
+    }
 }
 
-static int enumerated(const su_actor *a, uint32_t w, uint32_t h,
-                      int32_t x, int32_t z)
+static void mark_spans(uint8_t *candidates, const su_actor *a,
+                       uint32_t width, uint8_t bit)
 {
     uint32_t j;
-    if (a->explicit_coords) {
-        for (j = 0; j < a->coord_count; ++j)
-            if (a->coords[j].x == x && a->coords[j].z == z) return 1;
-        return 0;
+    for (j = 0; j < a->rect_count; ++j) {
+        const su_rect *span = &a->rects[j];
+        uint32_t i = (uint32_t)span->z * width + (uint32_t)span->x;
+        /* Validation guarantees one row and an in-bounds exclusive end. */
+        uint32_t end = i + (uint32_t)span->width;
+        for (; i < end; ++i) candidates[i] |= bit;
     }
-    if (a->mode == 5 || (a->mode >= 1 && a->mode <= 3 && !a->extra))
-        return listed(a, x, z);
-    return square(a, w, h, x, z);
 }
 
-static int keep(const su_actor *a, const su_cell *c, int32_t x, int32_t z)
+/* Return true only if this actor still needs per-cell rectangle tests. */
+static int prepare_candidates(uint8_t *candidates, const su_actor *a,
+                              uint32_t width, uint32_t height, uint8_t bit)
+{
+    if (!a->active) return 0;
+    if (a->mode == 5)
+        mark_spans(candidates, a, width, bit);
+    else if (a->mode >= 1 && a->mode <= 3 && !a->extra)
+        return 1;
+    else
+        mark_square(candidates, a, width, height, bit);
+    return 0;
+}
+
+int su_p2_keeps(const su_actor *a, const su_cell *c, int32_t x, int32_t z)
 {
     int64_t r, dx, dz;
     if (!a->active) return 0;
@@ -134,22 +153,39 @@ su_status su_plan(const su_input *in, su_workspace *w, su_output *out)
     uint32_t i, j, n, candidates = 0, desired = 0;
     su_status status = validate(in, w, out);
     if (status != SU_OK) return status;
-    n = in->width * in->height;
+    const su_actor *p1 = &in->actors[0], *p2 = &in->actors[1];
+    const uint32_t width = in->width, height = in->height;
+    const int p2_spans = p2->active && p2->mode == 5;
+    int test_p1_rects = 0;
+    n = width * height;
     for (i = 0; i < SU_MAX_CELLS; ++i) {
         w->candidates[i] = 0;
         w->staged.desired[i] = SU_NONE;
         w->staged.keep_p2[i] = 0;
     }
-    for (i = 0; i < n; ++i) {
-        int32_t x = (int32_t)(i % in->width), z = (int32_t)(i / in->width);
-        for (j = 0; j < 2; ++j)
-            if (in->actors[j].active && enumerated(&in->actors[j], in->width,
-                                                  in->height, x, z))
-                w->candidates[i] |= (uint8_t)(1u << j);
-        if (w->candidates[i] && ++candidates > in->max_candidates)
-            return SU_CAPACITY;
-        if (keep(&in->actors[1], &in->cells[i], x, z))
-            w->staged.keep_p2[i] = SU_KEEP_BOTH;
+    if (p1->active && p1->explicit_coords) {
+        /* Validated coordinates fit the grid. Repeats set the same actor bit. */
+        for (i = 0; i < p1->coord_count; ++i) {
+            const su_coord *coord = &p1->coords[i];
+            w->candidates[(uint32_t)coord->z * width + (uint32_t)coord->x] = 1;
+        }
+    } else {
+        test_p1_rects = prepare_candidates(w->candidates, p1, width, height, 1);
+    }
+    const int test_p2_rects = prepare_candidates(w->candidates, p2, width, height, 2);
+    i = 0;
+    for (int32_t z = 0; z < (int32_t)height; ++z) {
+        for (int32_t x = 0; x < (int32_t)width; ++x, ++i) {
+            if (test_p1_rects && listed(p1, x, z))
+                w->candidates[i] |= 1;
+            if (test_p2_rects && listed(p2, x, z))
+                w->candidates[i] |= 2;
+            if (w->candidates[i] && ++candidates > in->max_candidates)
+                return SU_CAPACITY;
+            /* Mode 5 has the same membership for enumeration and retention. */
+            if (p2_spans ? (w->candidates[i] & 2) : su_p2_keeps(p2, &in->cells[i], x, z))
+                w->staged.keep_p2[i] = SU_KEEP_BOTH;
+        }
     }
     for (i = 0; i < n; ++i) {
         uint8_t layer = SU_NONE;

@@ -57,19 +57,44 @@ class ProviderTests(unittest.TestCase):
                            "-Werror", "-pedantic", "-ffp-contract=off", str(SOURCE / "provider.c"),
                            str(SOURCE / "planner.c"), str(SOURCE / "test_provider.c"), "-o", str(exe)]
                 if sanitize:
-                    command += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+                    command += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                                "-fno-sanitize-recover=all"]
                 subprocess.run(command, check=True, capture_output=True, text=True)
                 result = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
                 self.assertRegex(result.stdout, r"provider checks passed; caller-owned storage=\d+ bytes")
 
+    def test_checked_queue_host_and_sanitizers(self):
+        cc = shutil.which("cc")
+        if not cc:
+            self.skipTest("host C compiler unavailable")
+        with tempfile.TemporaryDirectory(prefix="streaming-queue-") as temp:
+            for sanitize in (False, True):
+                exe = Path(temp) / ("sanitized" if sanitize else "checked-queue")
+                flags = ["-O2"]
+                if sanitize:
+                    flags = ["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                             "-fno-sanitize-recover=all", "-fno-pie", "-no-pie"]
+                subprocess.run(
+                    [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic",
+                     "-ffp-contract=off", *flags,
+                     *(str(SOURCE / f"{name}.c")
+                       for name in ("provider", "planner", "queue_check", "test_checked_queue")),
+                     "-o", str(exe)],
+                    check=True,
+                )
+                result = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
+                self.assertEqual(result.stdout.strip(), "frozen queue checks passed")
+
     @unittest.skipUnless(EE.exists(), "local EE compiler unavailable")
     def test_ee_no_heap_or_unresolved_helpers(self):
+        flags = ["-std=c11", "-O2", "-G0", "-mabi=eabi", "-mlong32", "-mgp64", "-march=r5900",
+                 "-mno-abicalls", "-fno-pic", "-ffreestanding", "-fno-builtin",
+                 "-fno-tree-loop-distribute-patterns", "-Wall", "-Wextra", "-Werror"]
         with tempfile.TemporaryDirectory(prefix="streaming-provider-ee-") as temp:
             objects = []
-            for name in ("provider", "planner"):
+            for name in ("provider", "planner", "queue_check"):
                 obj = Path(temp) / (name + ".o")
-                subprocess.run([str(EE), "-std=c99", "-O2", "-G0", "-mabi=eabi", "-mno-abicalls", "-fno-pic", "-ffreestanding", "-fno-builtin",
-                                "-fno-tree-loop-distribute-patterns", "-Wall", "-Wextra", "-Werror",
+                subprocess.run([str(EE), *flags,
                                 "-c", str(SOURCE / (name + ".c")), "-o", str(obj)],
                                check=True, capture_output=True, text=True)
                 objects.append(obj)
@@ -80,14 +105,24 @@ class ProviderTests(unittest.TestCase):
             nm = EE.with_name("mips64r5900el-ps2-elf-nm")
             result = subprocess.run([str(nm), "-u", str(combined)], check=True, capture_output=True, text=True)
             self.assertEqual(result.stdout.strip(), "")
+            result = subprocess.run([str(nm), "-u", str(objects[-1])],
+                                    check=True, capture_output=True, text=True)
+            self.assertEqual(result.stdout.strip(), "")
             dump = subprocess.run([str(EE.with_name("mips64r5900el-ps2-elf-objdump")), "-d", str(objects[0])],
                                   check=True, capture_output=True, text=True).stdout
             self.assertIn("cvt.w.s", dump)  # same positive-containing conversion as G+221F4
             self.assertNotIn("ctc1", dump)  # no silent FCSR rounding-mode replacement
             probe = Path(temp) / "size.c"
-            probe.write_text('#include "provider.h"\nchar sp_size_marker[sizeof(sp_provider)];\n')
+            probe.write_text(
+                '#include "provider.h"\n'
+                '_Static_assert(sizeof(long) == 4, "EE long width");\n'
+                '_Static_assert(sizeof(void *) == 4, "EE data pointer width");\n'
+                '_Static_assert(sizeof(void (*)(void)) == 4, "EE function pointer width");\n'
+                '_Static_assert(_Alignof(sp_provider) == 16, "provider alignment");\n'
+                'char sp_size_marker[sizeof(sp_provider)];\n'
+            )
             size_obj = Path(temp) / "size.o"
-            subprocess.run([str(EE), "-G0", "-mabi=eabi", "-mno-abicalls", "-fno-pic", "-I", str(SOURCE), "-c", str(probe), "-o", str(size_obj)],
+            subprocess.run([str(EE), *flags, "-I", str(SOURCE), "-c", str(probe), "-o", str(size_obj)],
                            check=True, capture_output=True, text=True)
             sizes = subprocess.run([str(nm), "-S", str(size_obj)], check=True, capture_output=True, text=True).stdout
             match = re.search(r"\b([0-9a-fA-F]+)\s+[BC]\s+sp_size_marker", sizes)

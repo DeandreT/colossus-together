@@ -135,6 +135,8 @@ static uint32_t plan_tag(void)
     return tag;
 }
 
+static void position(uint32_t a, float x, float z);
+
 static uint32_t batch(const sp_batch_args *args)
 {
     uint32_t i, layer;
@@ -182,6 +184,11 @@ static uint32_t batch(const sp_batch_args *args)
         }
     }
     if (action == 3) { action = 0; return 0; }
+    if (action == 7) {
+        action = 0;
+        /* Simulate P2 moving across a rounding boundary during suspension. */
+        position(P2 + 0xa0, 45.75f, 30.25f);
+    }
     return 1;
 }
 
@@ -286,6 +293,52 @@ static void union_and_explicit(void)
     sp_submit(&p, &a);
     assert(p.fault == SP_OK && p.submitted && submitted_cells == 36);
     count = batch_calls; sp_fallback(&p); sp_submit(&p, &a); assert(batch_calls == count);
+}
+
+static void submit_iteration(int fallback)
+{
+    const sp_batch_args args = {COORDS, 1, 30, 30, 1, 1, 30, 30, 30, 30};
+    put(COORDS, 30); put(COORDS + 4, 30);
+    sp_begin(&p);
+    if (fallback) sp_fallback(&p);
+    else sp_submit(&p, &args);
+    assert(batch_calls && p.submitted && p.fault == SP_OK);
+}
+
+static void post_batch_keep(int fallback)
+{
+    uint32_t layer, active;
+    setup(); position(P2 + 0xa0, 45.25f, 30.25f);
+    action = 7;
+    submit_iteration(fallback);
+    sp_refresh_keep(&p);
+    for (layer = 0; layer < 2; ++layer) {
+        record(42, 30, layer); assert(sp_keep_record(&p, RECORD)); /* pre-batch */
+        record(48, 30, layer); assert(sp_keep_record(&p, RECORD)); /* refreshed */
+        record(50, 30, layer); assert(!sp_keep_record(&p, RECORD)); /* neither */
+    }
+    sp_begin(&p);
+    sp_refresh_keep(&p);
+    for (layer = 0; layer < 2; ++layer) {
+        record(42, 30, layer); assert(!sp_keep_record(&p, RECORD));
+        record(48, 30, layer); assert(sp_keep_record(&p, RECORD));
+    }
+    assert(p.fault == SP_OK);
+
+    for (active = 0; active < 2; ++active) {
+        setup();
+        refs[1].active = active;
+        submit_iteration(fallback);
+        for (layer = 0; layer < 2; ++layer) {
+            record(50, 30, layer);
+            assert(sp_keep_record(&p, RECORD));
+            assert(p.fault == SP_NO_ITERATION);
+        }
+        sp_refresh_keep(&p);
+        sp_begin(&p);
+        assert(sp_keep_record(&p, RECORD));
+        assert(p.fault == SP_NO_ITERATION && notices == 1);
+    }
 }
 
 static void descriptor(uint32_t d, uint32_t r, uint32_t mode, uint32_t x, uint32_t z, uint32_t width)
@@ -402,10 +455,605 @@ static void failures(void)
     assert(!sp_ee_read(0, SP_EE_END - 1, &k, 4));
 }
 
+typedef struct {
+    su_output approved;
+    uint8_t visited[SU_MAX_CELLS];
+    unsigned calls, seen, base_batches;
+    uint32_t iteration, desired, cancel, move_during_batch;
+    int answer;
+} decision_fixture;
+
+static decision_fixture decision;
+
+static int decide_plan(void *u, const su_output *plan, uint32_t iteration,
+                       uint32_t width, uint32_t height)
+{
+    decision_fixture *d = u;
+    assert(d == &decision && plan == &p.plan);
+    assert(width == 60 && height == 60 && plan->cell_count == width * height);
+    assert(iteration == p.iteration && iteration == d->iteration);
+    assert(plan->desired_count == d->desired && p.plan_valid && p.busy);
+    assert(!p.submitted && !p.scope_active && !p.active_batch && !p.active_iteration);
+    assert(batch_calls == d->base_batches && !d->calls);
+    ++d->calls;
+    d->approved = *plan;
+    if (d->cancel == 1) sp_refresh_keep(&p);
+    if (d->cancel == 2) current_execution = OTHER_EXECUTION;
+    if (d->cancel == 3) ++refs[1].generation;
+    return d->answer;
+}
+
+static uint32_t verified_batch(const sp_batch_args *args)
+{
+    uint32_t i, first = batch_calls == decision.base_batches;
+    uint32_t result;
+    assert(decision.calls == 1 && memcmp(&p.plan, &decision.approved, sizeof(p.plan)) == 0);
+    for (i = 0; i < args->count; ++i) {
+        uint32_t index = cell(p.native_coords[i].word[0], p.native_coords[i].word[1]);
+        assert(index < decision.approved.cell_count);
+        assert(decision.approved.desired[index] <= 1 && !decision.visited[index]);
+        decision.visited[index] = 1;
+        ++decision.seen;
+    }
+    if (first && decision.move_during_batch) action = 6; /* Existing suspended-owner control. */
+    result = batch(args);
+    if (first && decision.move_during_batch) position(P2 + 0xa0, 30.2f, 30.2f);
+    return result;
+}
+
+static sp_batch_args explicit_square(void)
+{
+    uint32_t x, z, n = 0;
+    for (z = 27; z < 33; ++z) for (x = 27; x < 33; ++x) {
+        put(COORDS + n * 16, x);
+        put(COORDS + n * 16 + 4, z);
+        ++n;
+    }
+    return (sp_batch_args){COORDS, n, 27, 27, 6, 6, 30, 30, 30, 30};
+}
+
+static void expected_decision(uint32_t desired, int answer)
+{
+    memset(&decision, 0, sizeof decision);
+    decision.desired = desired;
+    decision.iteration = p.iteration;
+    decision.base_batches = batch_calls;
+    decision.answer = answer;
+}
+
+static void checked(int fallback, const sp_batch_args *args, sp_admit_plan decide)
+{
+    if (fallback) sp_fallback_checked(&p, decide, &decision);
+    else sp_submit_checked(&p, args, decide, &decision);
+}
+
+static void original_selection(int fallback)
+{
+    sp_config c = setup();
+    const sp_batch_args args = explicit_square();
+    const uint32_t keep_corner = cell(33, 33);
+    c.batch = verified_batch;
+    assert(sp_init(&p, &c));
+    position(P2 + 0xa0, 31.2f, 31.2f);
+    sp_begin(&p);
+    expected_decision(47, 1);
+    decision.move_during_batch = 1;
+    sp_refresh_keep(&p);
+    assert(!decision.calls && !batch_calls);
+    checked(fallback, &args, decide_plan);
+    assert(p.fault == SP_OK && p.submitted && !p.admission_denied);
+    assert(decision.seen == 47 && submitted_cells == 47 && batch_calls == 4);
+    assert(p.plan.desired_count == 47 && p.keep_stale && p.prior_keep_valid);
+    assert(!p.scope_active && !p.active_batch && !p.active_iteration && !p.busy);
+    sp_refresh_keep(&p);
+    assert(p.fault == SP_OK && !p.keep_stale && p.plan.desired_count == 36 && p.iteration == 1);
+    assert(decision.approved.desired_count == 47 && decision.approved.desired[keep_corner] <= 1);
+    assert(p.plan.desired[keep_corner] == SU_NONE && p.plan.keep_p2[keep_corner] == SU_KEEP_BOTH);
+    checked(!fallback, &args, decide_plan);
+    sp_submit(&p, &args);
+    sp_fallback(&p);
+    assert(decision.calls == 1 && batch_calls == 4);
+}
+
+static void expect_keep(uint32_t x, uint32_t z, uint32_t keep)
+{
+    for (uint32_t layer = 0; layer < 2; ++layer) {
+        record(x, z, layer);
+        assert(sp_keep_record(&p, RECORD) == keep);
+        assert(p.fault == SP_OK);
+    }
+}
+
+static void unload_first_keep(int empty_submit)
+{
+    setup();
+    position(P2 + 0xa0, 40.2f, 40.2f);
+    descriptor(DESC1, RECTS1, 3, 40, 40, 2);
+    put(TABLE + cell(37, 40) * 24 + 16, DESC1);
+    sp_begin(&p);
+    sp_refresh_keep(&p);
+    expect_keep(37, 40, 1); /* Type-3 retention beyond the selection rectangle. */
+
+    put(S - 0x2c, empty_submit ? 0 : 1);
+    put(S - 0x28, 0); /* A supported force-path radius shrink. */
+    if (empty_submit) {
+        expected_decision(0, 0);
+        sp_fallback_checked(&p, decide_plan, &decision);
+        assert(p.submitted && !p.plan.desired_count && !decision.calls && !batch_calls);
+        expect_keep(37, 40, 1); /* No tile, so no refresh is required yet. */
+    }
+    sp_refresh_keep(&p);
+    expect_keep(37, 40, 1);
+    assert(!batch_calls && !p.keep_stale);
+    sp_begin(&p);
+    sp_refresh_keep(&p);
+    expect_keep(37, 40, 0);
+}
+
+static void empty_edge_keep(int fallback, int prior_refresh)
+{
+    const sp_batch_args args = {COORDS, 0, 59, 25, 1, 1, 60, 25, 59, 25};
+    setup();
+    position(GC + 0x340, 59.75f, 25.25f);
+    position(P2 + 0xa0, prior_refresh == 2 ? 57.25f : 59.75f, 25.25f);
+    put(S - 0x28, 0);
+    sp_begin(&p);
+    if (prior_refresh == 2) {
+        sp_refresh_keep(&p);
+        expect_keep(57, 25, 1); /* Nonzero history away from the edge. */
+        position(P2 + 0xa0, 59.75f, 25.25f);
+    }
+    if (prior_refresh) {
+        put(S - 0x2c, 0);
+        sp_refresh_keep(&p);
+        expect_keep(59, 25, 0); /* Initialize history without the edge bit. */
+        put(S - 0x2c, 1);
+    }
+    assert(p.actors[1].rounded_x == 60 && p.actors[1].containing_x == 59);
+
+    const uint32_t before = policy_calls;
+    expected_decision(0, 0);
+    checked(fallback, &args, decide_plan);
+    assert(p.fault == SP_OK && p.submitted && !p.keep_stale && !p.admission_denied);
+    assert(!p.plan.candidate_count && !p.plan.desired_count && policy_calls == before);
+    assert(!decision.calls && !batch_calls);
+    expect_keep(59, 25, 1); /* Retention includes the column selection omits. */
+
+    put(S - 0x2c, 0);
+    sp_refresh_keep(&p);
+    expect_keep(59, 25, 1);
+    expect_keep(57, 25, prior_refresh == 2);
+    sp_begin(&p);
+    sp_refresh_keep(&p);
+    expect_keep(59, 25, 0);
+    expect_keep(57, 25, 0);
+    assert(!decision.calls && !batch_calls && policy_calls == before);
+}
+
+static void checked_keep_history(void)
+{
+    sp_config c = setup();
+    c.batch = verified_batch;
+    assert(sp_init(&p, &c));
+    position(P2 + 0xa0, 40.2f, 40.2f);
+    sp_begin(&p);
+    sp_refresh_keep(&p);
+    expect_keep(37, 40, 1);
+    put(S - 0x28, 0);
+    position(P2 + 0xa0, 50.2f, 50.2f);
+    sp_refresh_keep(&p);
+    expect_keep(50, 50, 1);
+    position(P2 + 0xa0, 45.25f, 30.25f);
+    sp_refresh_keep(&p);
+    expect_keep(45, 30, 1);
+    expect_keep(37, 40, 1);
+    expect_keep(50, 50, 1);
+    expect_keep(42, 30, 0);
+
+    put(S - 0x28, 2); /* Observe additional interest in the actual dispatch plan. */
+    expected_decision(72, 1);
+    action = 7; /* Existing synthetic movement during the batch. */
+    sp_fallback_checked(&p, decide_plan, &decision);
+    assert(p.fault == SP_OK && p.submitted && p.keep_stale && decision.calls == 1);
+    assert(batch_calls && decision.seen == 72);
+    assert(!decision.approved.keep_p2[cell(37, 40)]);
+    assert(!decision.approved.keep_p2[cell(50, 50)]);
+    assert(decision.approved.desired[cell(37, 40)] == SU_NONE);
+    assert(decision.approved.keep_p2[cell(42, 30)] == SU_KEEP_BOTH);
+
+    position(P2 + 0xa0, 50.2f, 40.2f);
+    sp_refresh_keep(&p);
+    expect_keep(37, 40, 1); /* Explicit pre-batch refresh. */
+    expect_keep(50, 50, 1); /* Independent intermediate explicit sample. */
+    expect_keep(42, 30, 1); /* First tile's selection, outside earlier samples. */
+    expect_keep(48, 30, 1); /* Verified batch-return sample. */
+    expect_keep(50, 40, 1); /* Explicit post-batch refresh. */
+    expect_keep(55, 55, 0);
+    sp_begin(&p);
+    sp_refresh_keep(&p);
+    expect_keep(37, 40, 0);
+    expect_keep(50, 50, 0);
+    expect_keep(42, 30, 0);
+    expect_keep(48, 30, 0);
+    expect_keep(50, 40, 1);
+}
+
+static void refused(int fallback, sp_admit_plan decide, int answer)
+{
+    setup();
+    const sp_batch_args args = explicit_square();
+    sp_begin(&p);
+    expected_decision(36, answer);
+    checked(fallback, &args, decide);
+    assert(p.plan_valid && p.plan.desired_count == 36 && p.admission_denied);
+    assert(p.fault == SP_OK && !notices && !p.submitted && !p.keep_stale && !p.batch_sequence);
+    assert(!p.scope_active && !p.active_batch && !p.active_iteration && !p.busy);
+    assert(decision.calls == (decide != NULL) && !batch_calls && !submitted_cells);
+    assert(!p.plan.keep_p2[cell(50, 50)]);
+    uint32_t reads_before = reads;
+    assert(sp_keep_record(&p, UINT32_MAX) == 1 && reads == reads_before);
+    const uint32_t policy_before = policy_calls;
+    sp_submit(&p, &args);
+    sp_fallback(&p);
+    checked(!fallback, &args, decide_plan);
+    assert(policy_calls == policy_before && !batch_calls && decision.calls == (decide != NULL));
+
+    sp_refresh_keep(&p);
+    record(50, 50, 0);
+    assert(p.admission_denied && sp_keep_record(&p, RECORD) == 1);
+    checked(fallback, &args, decide_plan);
+    assert(p.fault == SP_OK && !batch_calls && decision.calls == (decide != NULL));
+    sp_begin(&p);
+    expected_decision(36, 1);
+    checked(fallback, &args, decide_plan);
+    assert(!p.admission_denied && p.submitted && decision.calls == 1 && submitted_cells == 36);
+}
+
+static void solo_empty_and_next_iteration(void)
+{
+    sp_batch_args args = explicit_square();
+    setup();
+    refs[1].active = 0;
+    sp_begin(&p);
+    args.count = 0;
+    expected_decision(0, 0);
+    sp_submit_checked(&p, &args, decide_plan, &decision);
+    assert(p.submitted && !p.admission_denied && !decision.calls && !batch_calls);
+    sp_refresh_keep(&p);
+    sp_fallback_checked(&p, decide_plan, &decision);
+    assert(p.plan.desired_count == 36 && !decision.calls && !batch_calls);
+    sp_begin(&p);
+    expected_decision(36, 1);
+    sp_fallback_checked(&p, decide_plan, &decision);
+    assert(p.submitted && decision.calls == 1 && submitted_cells == 36 && p.fault == SP_OK);
+    /* Checked approval still carries the existing post-batch refresh obligation. */
+    assert(sp_keep_record(&p, RECORD) && p.fault == SP_NO_ITERATION);
+
+    setup();
+    refs[1].active = 0;
+    put(S - 0x2c, 0);
+    put(S - 0x28, 0);
+    sp_begin(&p);
+    sp_fallback_checked(&p, NULL, NULL);
+    assert(p.submitted && !p.admission_denied && !batch_calls && p.fault == SP_OK);
+}
+
+static void callback_and_batch_failures(void)
+{
+    const sp_fault expected[] = {SP_REENTRY, SP_EXECUTION, SP_GENERATION};
+    for (uint32_t i = 0; i < 3; ++i) {
+        setup();
+        sp_begin(&p);
+        expected_decision(36, 1);
+        decision.cancel = i + 1;
+        sp_fallback_checked(&p, decide_plan, &decision);
+        assert(decision.calls == 1 && !batch_calls && p.fault == expected[i]);
+        assert(notices == 1 && !p.busy && !p.scope_active && sp_keep_record(&p, RECORD));
+    }
+    setup();
+    sp_begin(&p);
+    expected_decision(36, 1);
+    action = 3; /* Existing batch fixture faults after some work was emitted. */
+    sp_fallback_checked(&p, decide_plan, &decision);
+    assert(decision.calls == 1 && batch_calls == 1 && submitted_cells > 0);
+    assert(!p.scope_active && !p.submitted && p.fault == SP_BATCH);
+    sp_fallback(&p);
+    assert(batch_calls == 1 && notices == 1 && sp_keep_record(&p, RECORD));
+}
+
+enum {
+    BOUNDARY_RETURN, BOUNDARY_FINAL, BOUNDARY_STILL, BOUNDARY_MODE5,
+    BOUNDARY_DESCRIPTOR, BOUNDARY_BAD_POINT, BOUNDARY_BAD_CELL
+};
+static unsigned boundary_case, boundary_policy_calls;
+
+static uint32_t boundary_batch(const sp_batch_args *args)
+{
+    const int first = batch_calls == 0;
+    assert(args->min_x == (first ? 0u : 16u) && args->min_z == 0 &&
+           args->count == (first ? 30u : 6u));
+    if (first) boundary_policy_calls = policy_calls;
+    assert(policy_calls == boundary_policy_calls && !p.admission_denied);
+    assert(verified_batch(args) == 1); /* Exact approved plan and real predicate. */
+    if (boundary_case == BOUNDARY_STILL) return 1;
+    if (first) {
+        if (boundary_case == BOUNDARY_BAD_POINT) {
+            put(P2 + 0xa0, 0x7fc00000u);
+        } else if (boundary_case == BOUNDARY_BAD_CELL) {
+            bad_read = TABLE + cell(17, 7) * 24 + 16;
+            position(P2 + 0xa0, 14.515625f, 7.25f);
+        } else if (boundary_case == BOUNDARY_MODE5) {
+            /* The center and row list are new, even without a position change. */
+            descriptor(DESC1, RECTS1, 5, 54, 7, 2);
+            put(TABLE + cell(14, 7) * 24 + 16, DESC1);
+        } else if (boundary_case == BOUNDARY_DESCRIPTOR) {
+            /* Cross a containing-cell boundary with the same rounded chip.
+             * The new mode-3 center only retains matching descriptors. */
+            descriptor(DESC1, RECTS1, 3, 15, 7, 1);
+            put(TABLE + cell(17, 7) * 24 + 16, DESC1);
+            position(P2 + 0xa0, 15.015625f, 7.25f);
+        } else {
+            position(P2 + 0xa0, 14.515625f, 7.25f);
+        }
+    } else {
+        if (boundary_case == BOUNDARY_MODE5)
+            put(TABLE + cell(14, 7) * 24 + 16, 0);
+        if (boundary_case == BOUNDARY_DESCRIPTOR) {
+            put(TABLE + cell(15, 7) * 24 + 16, 0);
+            /* Keep the mask's old interest even though the candidate changes. */
+            put(TABLE + cell(17, 7) * 24 + 16, DESC0);
+        }
+        position(P2 + 0xa0, boundary_case == BOUNDARY_FINAL ? 13.484375f :
+                 boundary_case == BOUNDARY_DESCRIPTOR ? 14.96875f : 14.46875f, 7.25f);
+    }
+    return 1;
+}
+
+static void keep_both(uint32_t x, int retained)
+{
+    for (uint32_t layer = 0; layer < 2; ++layer) {
+        record(x, 7, layer);
+        assert(sp_keep_record(&p, RECORD) == (uint32_t)retained);
+    }
+}
+
+static void batch_return_keeps(void)
+{
+    const sp_batch_args args = {COORDS, 1, 0, 0, 16, 16, 14, 7, 14, 7};
+    for (boundary_case = BOUNDARY_RETURN; boundary_case <= BOUNDARY_BAD_CELL; ++boundary_case) {
+        sp_config c = setup();
+        const int descriptor_step = boundary_case == BOUNDARY_DESCRIPTOR;
+        c.batch = boundary_batch;
+        assert(sp_init(&p, &c));
+        position(GC + 0x340, 14.484375f, 7.25f);
+        position(P2 + 0xa0, descriptor_step ? 14.984375f : 14.484375f, 7.25f);
+        if (descriptor_step) {
+            /* Exclude x=17 from the initial mode-0 keep and selection
+             * even though P2 rounds to 15. P1 still supplies x=11..16. */
+            descriptor(DESC0, RECTS0, 3, 17, 7, 1);
+            for (uint32_t z = 4; z < 10; ++z)
+                put(TABLE + cell(17, z) * 24 + 16, DESC0);
+        }
+        put(COORDS, 14); put(COORDS + 4, 7);
+        sp_begin(&p);
+        expected_decision(36, 1);
+        if (descriptor_step || boundary_case == BOUNDARY_MODE5)
+            sp_fallback_checked(&p, decide_plan, &decision);
+        else
+            sp_submit_checked(&p, &args, decide_plan, &decision);
+        assert(decision.calls == 1 && policy_calls == boundary_policy_calls);
+        assert(!p.scope_active && !p.active_batch && !p.active_iteration && !p.busy);
+        if (boundary_case >= BOUNDARY_BAD_POINT) {
+            const sp_fault expected = boundary_case == BOUNDARY_BAD_POINT ? SP_GEOMETRY : SP_READ;
+            assert(batch_calls == 1 && !p.submitted && p.fault == expected && notices == 1);
+            sp_refresh_keep(&p); sp_begin(&p);
+            keep_both(50, 1);
+            assert(p.fault == expected && notices == 1 && batch_calls == 1);
+            continue;
+        }
+        assert(batch_calls == 2 && p.submitted && p.keep_stale && p.fault == SP_OK);
+        assert(!memcmp(&p.plan, &decision.approved, sizeof(p.plan)));
+        if (boundary_case == BOUNDARY_FINAL)
+            position(P2 + 0xa0, 14.46875f, 7.25f); /* Last return differed from final refresh. */
+        sp_refresh_keep(&p);
+        assert(!p.keep_stale && p.fault == SP_OK && batch_calls == 2 && decision.calls == 1);
+        keep_both(11, !descriptor_step);
+        keep_both(17, boundary_case == BOUNDARY_RETURN || boundary_case == BOUNDARY_FINAL ||
+                      descriptor_step);
+        keep_both(10, boundary_case == BOUNDARY_FINAL);
+        keep_both(54, boundary_case == BOUNDARY_MODE5);
+        keep_both(56, 0);
+        if (boundary_case == BOUNDARY_STILL)
+            assert(!memcmp(p.plan.keep_p2, decision.approved.keep_p2, sizeof(p.plan.keep_p2)));
+        sp_begin(&p);
+        sp_refresh_keep(&p);
+        keep_both(54, 0);
+        keep_both(10, 0);
+        keep_both(17, 0);
+        assert(p.fault == SP_OK);
+    }
+}
+
+static const sp_batch_args deferral_args = {COORDS, 1, 10, 10, 1, 1, 10, 10, 10, 10};
+static struct {
+    unsigned credits, gates, move_after_first, fail_at, lose_sample_at;
+    int change_owner;
+} tile_run;
+
+static int decide_tile(void *u, const su_tile *tile, uint32_t iteration, uint32_t last)
+{
+    assert(u == &decision && decision.calls == 1 && iteration == p.iteration);
+    assert(p.busy && !p.scope_active && !p.active_batch && !p.active_iteration);
+    assert(last == (batch_calls == decision.base_batches ? 0 : p.batch_sequence));
+    assert(p.batch_sequence == batch_calls && !memcmp(&p.plan, &decision.approved, sizeof p.plan));
+    assert(tile == &p.tile && tile->count && tile->width <= 16 && tile->height <= 16);
+    for (uint32_t i = 0; i < tile->count; ++i) {
+        const uint32_t x = (uint32_t)tile->coords[i].x, z = (uint32_t)tile->coords[i].z;
+        assert(p.native_coords[i].word[0] == x && p.native_coords[i].word[1] == z);
+        assert(decision.approved.desired[cell(x, z)] == 0);
+    }
+    ++tile_run.gates;
+    if (tile_run.change_owner) current_execution = OTHER_EXECUTION;
+    return tile_run.credits != 0;
+}
+
+static uint32_t deferral_batch(const sp_batch_args *args)
+{
+    assert(tile_run.credits);
+    --tile_run.credits; /* Spend the synthetic reserve independently of the plan. */
+    assert(verified_batch(args) == 1);
+    if (tile_run.move_after_first && batch_calls == 1) position(P2 + 0xa0, 47.25f, 41.25f);
+    if (tile_run.lose_sample_at == batch_calls) bad_read = P2 + 0xa0;
+    return tile_run.fail_at != batch_calls;
+}
+
+static void guarded(int fallback, sp_admit_tile tile)
+{
+    if (fallback) sp_fallback_checked_tiles(&p, decide_plan, tile, &decision);
+    else sp_submit_checked_tiles(&p, &deferral_args, decide_plan, tile, &decision);
+}
+
+static void deferral_setup(int fallback, unsigned credits)
+{
+    sp_config c = setup();
+    c.batch = deferral_batch;
+    assert(sp_init(&p, &c));
+    memset(&tile_run, 0, sizeof tile_run);
+    tile_run.credits = credits;
+    put(COORDS, 10); put(COORDS + 4, 10);
+    put(S - 0x28, 0);
+    position(GC + 0x340, 10.25f, 10.25f);
+    position(P2 + 0xa0, 51.25f, 43.25f);
+    sp_begin(&p); sp_refresh_keep(&p);
+    position(P2 + 0xa0, 32.25f, 32.25f);
+    sp_refresh_keep(&p);
+    expected_decision(fallback ? 8 : 5, 1); /* Five tiles; one or four cells in the first. */
+}
+
+static void check_held_routes(unsigned state, unsigned prefix)
+{
+    const unsigned iteration = p.iteration, gates = tile_run.gates, plans = decision.calls;
+    assert(p.admission_denied == state && !p.submitted && p.fault == SP_OK);
+    sp_refresh_keep(&p);
+    assert(sp_keep_record(&p, UINT32_MAX) == 1);
+    guarded(0, decide_tile); guarded(1, decide_tile);
+    checked(0, &deferral_args, decide_plan); checked(1, &deferral_args, decide_plan);
+    sp_submit(&p, &deferral_args); sp_fallback(&p);
+    assert(p.iteration == iteration && p.admission_denied == state && p.fault == SP_OK &&
+           !p.submitted && batch_calls == prefix && p.batch_sequence == prefix &&
+           tile_run.gates == gates && decision.calls == plans && !notices);
+}
+
+static void defer_checked_tiles(int fallback, unsigned prefix)
+{
+    deferral_setup(fallback, prefix);
+    tile_run.move_after_first = prefix == 4; /* Separate return-only sample on final veto. */
+    guarded(fallback, decide_tile);
+    const unsigned state = prefix ? SP_ADMISSION_PARTIAL : SP_ADMISSION_DENIED;
+    assert(p.admission_denied == state && !p.submitted && p.fault == SP_OK && !notices &&
+           !p.busy && !p.scope_active && !p.active_batch && !p.active_iteration);
+    const unsigned issued = prefix ? (fallback ? 4 : 1) + prefix - 1 : 0;
+    assert(batch_calls == prefix && p.batch_sequence == prefix && submitted_cells == issued &&
+           p.keep_stale == (prefix != 0) && tile_run.gates == prefix + 1 && decision.calls == 1);
+    assert(!decision.approved.keep_p2[cell(51, 43)] && p.prior_keep_p2[cell(51, 43)] == SU_KEEP_BOTH);
+    assert(p.prior_keep_p2[cell(32, 32)] == SU_KEEP_BOTH);
+    if (prefix == 4) assert(p.prior_keep_p2[cell(47, 41)] == SU_KEEP_BOTH);
+
+    position(P2 + 0xa0, 49.25f, 39.25f);
+    tile_run.credits = 5; /* The reserve returning does not clear the stop. */
+    check_held_routes(state, prefix);
+    if (prefix == 4) assert(p.plan.keep_p2[cell(47, 41)] == SU_KEEP_BOTH);
+    if (prefix) {
+        sp_begin(&p);
+        assert(p.iteration == 1 && p.admission_denied == SP_ADMISSION_PARTIAL);
+        assert(!sp_reconcile_partial(&p, 1, prefix, 0) &&
+               !sp_reconcile_partial(&p, 1, prefix, 2) &&
+               !sp_reconcile_partial(&p, 0, prefix, 1) &&
+               !sp_reconcile_partial(&p, 1, prefix + 1, 1));
+        assert(sp_reconcile_partial(&p, 1, prefix, 1));
+        assert(!sp_reconcile_partial(&p, 1, prefix, 1)); /* Receipt is single-use. */
+        check_held_routes(SP_ADMISSION_RECONCILED, prefix);
+    } else {
+        assert(!sp_reconcile_partial(&p, 1, 0, 1));
+    }
+    sp_begin(&p);
+    assert(p.iteration == 2 && !p.admission_denied && !p.prior_keep_valid);
+    assert(!sp_reconcile_partial(&p, 1, prefix, 1));
+    expected_decision(fallback ? 8 : 5, 1);
+    tile_run.gates = 0;
+    guarded(fallback, decide_tile);
+    assert(p.submitted && p.fault == SP_OK && tile_run.gates == 2 && decision.calls == 1 &&
+           batch_calls == prefix + 2 && decision.approved.desired[cell(49, 39)] == 0 &&
+           decision.approved.desired[cell(32, 32)] == SU_NONE);
+    assert(submitted_cells == issued + (prefix ? 4 : fallback ? 8 : 5));
+}
+
+static void checked_tiles_other_paths(int fallback)
+{
+    for (unsigned scenario = 0; scenario < 6; ++scenario) {
+        deferral_setup(fallback, 5);
+        if (scenario == 0) tile_run.fail_at = 5;
+        if (scenario == 1) tile_run.lose_sample_at = 5;
+        if (scenario == 2) tile_run.change_owner = 1;
+        if (scenario == 3) decision.answer = 0; /* Whole-plan veto still precedes tile admission. */
+        if (scenario == 5) { /* No candidate on either route with zero radii. */
+            const sp_batch_args empty = {COORDS, 0, 10, 10, 1, 1, 10, 10, 10, 10};
+            put(S - 0x2c, 0);
+            if (fallback) guarded(1, decide_tile);
+            else sp_submit_checked_tiles(&p, &empty, decide_plan, decide_tile, &decision);
+        } else {
+            guarded(fallback, scenario == 4 ? NULL : decide_tile);
+        }
+        if (scenario <= 2) {
+            const sp_fault wanted[] = {SP_BATCH, SP_READ, SP_EXECUTION};
+            assert(p.fault == wanted[scenario] && batch_calls == (scenario == 2 ? 0u : 5u) &&
+                   !p.admission_denied && !p.submitted && notices == 1);
+            assert(!sp_reconcile_partial(&p, 1, batch_calls, 1));
+            sp_refresh_keep(&p); sp_begin(&p);
+            assert(p.iteration == 1 && p.fault == wanted[scenario] && sp_keep_record(&p, UINT32_MAX));
+        } else {
+            assert(p.fault == SP_OK && !batch_calls && !tile_run.gates &&
+                   decision.calls == (scenario == 5 ? 0u : 1u));
+            assert(p.submitted == (scenario == 5) && p.admission_denied ==
+                   (scenario == 5 ? SP_ADMISSION_OPEN : SP_ADMISSION_DENIED));
+        }
+    }
+
+    deferral_setup(fallback, 5);
+    guarded(fallback, decide_tile);
+    assert(p.fault == SP_OK && p.submitted && p.keep_stale && batch_calls == 5 && tile_run.gates == 5);
+    const unsigned work = submitted_cells;
+    sp_refresh_keep(&p);
+    guarded(fallback, decide_tile);
+    assert(p.fault == SP_OK && !p.keep_stale && !p.admission_denied && decision.calls == 1 &&
+           batch_calls == 5 && submitted_cells == work);
+}
+
 int main(void)
 {
     basic(); union_and_explicit(); modes_and_radii(); fallback_arguments_and_state5();
+    post_batch_keep(0); post_batch_keep(1);
     logical_execution_scope(); failures();
+    original_selection(0);
+    original_selection(1);
+    unload_first_keep(0);
+    unload_first_keep(1);
+    checked_keep_history();
+    for (int fallback = 0; fallback <= 1; ++fallback) {
+        for (int prior_refresh = 0; prior_refresh <= 2; ++prior_refresh)
+            empty_edge_keep(fallback, prior_refresh);
+        refused(fallback, decide_plan, 0);
+        refused(fallback, decide_plan, -1);
+        refused(fallback, decide_plan, 2);
+        refused(fallback, NULL, 1);
+        defer_checked_tiles(fallback, 0);
+        defer_checked_tiles(fallback, 1);
+        defer_checked_tiles(fallback, 4);
+        checked_tiles_other_paths(fallback);
+    }
+    solo_empty_and_next_iteration();
+    callback_and_batch_failures();
+    batch_return_keeps();
     printf("provider checks passed; caller-owned storage=%lu bytes\n", (unsigned long)sp_storage_size());
     return 0;
 }

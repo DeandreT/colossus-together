@@ -59,6 +59,8 @@ typedef enum {
  * Workspace must not overlap input/views/output. Output must not overlap
  * input/views. Pointer readability and callback purity are caller contracts. */
 su_status su_plan(const su_input *in, su_workspace *work, su_output *out);
+/* Same retention rule as su_plan, for one cell and a validated P2 view. */
+int su_p2_keeps(const su_actor *, const su_cell *, int32_t x, int32_t z);
 int su_choose_layer(const su_output *out, uint32_t cell, uint32_t layer,
                     uint32_t native_state);
 

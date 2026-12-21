@@ -232,13 +232,12 @@ static int actor_position(sp_provider *p, uint32_t actor, float dst[4])
     return 1;
 }
 
-static int coordinates(sp_provider *p, uint32_t i)
+static int coordinates(sp_provider *p, const float pos[4], su_actor *a)
 {
-    su_actor *a = &p->actors[i];
     float x = as_float(0x7fc00000u), z = x;
     a->rounded_x = a->rounded_z = INT32_MIN;
-    p->config.get_chip(p->position[i], &a->rounded_x, &a->rounded_z);
-    p->config.get_chip_float(p->position[i], &x, &z);
+    p->config.get_chip(pos, &a->rounded_x, &a->rounded_z);
+    p->config.get_chip_float(pos, &x, &z);
     if (!finite_float(x) || !finite_float(z) || x < 0 || z < 0 ||
         x >= (float)p->config.width || z >= (float)p->config.height ||
         a->rounded_x < 0 || a->rounded_z < 0 ||
@@ -255,41 +254,81 @@ void sp_begin(void *ctx)
     sp_map_header h;
     uint32_t i;
     if (!enter(p)) return;
+    if (p->admission_denied == SP_ADMISSION_PARTIAL) goto done;
     if (p->iteration == UINT32_MAX) { fault(p, SP_GENERATION); goto done; }
     if (p->snapshot_valid && !same_refs(p)) goto done;
     if (!header(p, &h)) goto done;
     if (p->snapshot_valid && !same_geometry(&h, &p->geometry)) { fault(p, SP_MAP); goto done; }
     p->geometry = h;
     p->iteration++; p->snapshot_valid = p->plan_valid = p->submitted = 0;
+    p->keep_stale = p->prior_keep_valid = 0;
     if (!refs_now(p, p->refs) ||
         !point(p, p->config.gc_global + 0x340, p->position[0])) goto done;
     for (i = 0; i < 2; ++i) {
         p->actors[i].active = (uint8_t)p->refs[i].active;
         if (!p->refs[i].active) continue;
         if (i && !actor_position(p, p->refs[i].actor, p->position[i])) goto done;
-        if (!coordinates(p, i)) goto done;
+        if (!coordinates(p, p->position[i], &p->actors[i])) goto done;
     }
-    if (same_refs(p)) p->snapshot_valid = 1;
+    if (same_refs(p)) {
+        p->admission_denied = SP_ADMISSION_OPEN;
+        p->snapshot_valid = 1;
+    }
 done:
     p->busy = 0;
+}
+
+int sp_reconcile_partial(void *ctx, uint32_t iteration, uint32_t last_returned, uint32_t accounted)
+{
+    sp_provider *p = (sp_provider *)ctx;
+    if (!enter(p)) return 0;
+    const int exact = p->admission_denied == SP_ADMISSION_PARTIAL && accounted == 1 &&
+                      iteration == p->iteration && last_returned == p->batch_sequence;
+    if (exact) p->admission_denied = SP_ADMISSION_RECONCILED;
+    p->busy = 0;
+    return exact;
+}
+
+static int cell_view(sp_provider *p, const sp_map_header *h, uint32_t index, su_cell *c)
+{
+    uint32_t desc, extra, mode = 0;
+    if (!word(p, h->table + index * 24 + 16, &desc) ||
+        !word(p, h->table + index * 24 + 20, &extra)) return 0;
+    if (desc && !word(p, desc, &mode)) return 0;
+    if (mode > 5) { fault(p, SP_MAP); return 0; }
+    c->descriptor = desc; c->mode = (uint8_t)mode; c->extra = (uint8_t)(extra != 0);
+    return 1;
+}
+
+static int rect_list(sp_provider *p, uint32_t descriptor, uint32_t stride,
+                     uint32_t *count, uint32_t *list)
+{
+    if (!word(p, descriptor + 0x14, count) || !word(p, descriptor + 0x18, list)) return 0;
+    if (*count > SP_RECT_CAP) { fault(p, SP_CAPACITY); return 0; }
+    if (*count && ((*list & 3u) || !region(*list, *count * stride))) {
+        fault(p, SP_MAP); return 0;
+    }
+    return 1;
+}
+
+static int read_rect(sp_provider *p, uint32_t address, uint32_t stride, su_rect *r)
+{
+    unsigned char b[12];
+    if (!read_bytes(p, address, b, stride)) return 0;
+    r->x = little16(b); r->z = little16(b + 2); r->width = little16(b + 4);
+    r->height = stride == 8 ? 1 : little16(b + 6);
+    return 1;
 }
 
 static int views(sp_provider *p, const sp_map_header *h)
 {
     uint32_t i, k, n = h->width * h->height;
-    for (i = 0; i < n; ++i) {
-        uint32_t desc, extra, mode = 0;
-        if (!word(p, h->table + i * 24 + 16, &desc) ||
-            !word(p, h->table + i * 24 + 20, &extra)) return 0;
-        if (desc && !word(p, desc, &mode)) return 0;
-        if (mode > 5) { fault(p, SP_MAP); return 0; }
-        p->cells[i].descriptor = desc; p->cells[i].mode = (uint8_t)mode;
-        p->cells[i].extra = (uint8_t)(extra != 0);
-    }
+    for (i = 0; i < n; ++i)
+        if (!cell_view(p, h, i, &p->cells[i])) return 0;
     for (i = 0; i < 2; ++i) {
         su_actor *a = &p->actors[i];
         const su_cell *c;
-        uint32_t count = 0, list = 0, stride;
+        uint32_t count, list, stride;
         a->explicit_coords = 0; a->coords = 0; a->coord_count = 0;
         a->rects = p->rects[i]; a->rect_count = 0;
         a->near_radius = h->near_radius; a->outer_band = h->outer_band;
@@ -297,20 +336,62 @@ static int views(sp_provider *p, const sp_map_header *h)
         c = &p->cells[(uint32_t)a->containing_z * h->width + (uint32_t)a->containing_x];
         a->descriptor = c->descriptor; a->mode = c->mode; a->extra = c->extra;
         if (!(a->mode == 5 || (a->mode >= 1 && a->mode <= 3))) continue;
-        if (!word(p, a->descriptor + 0x14, &count) || !word(p, a->descriptor + 0x18, &list)) return 0;
-        if (count > SP_RECT_CAP) { fault(p, SP_CAPACITY); return 0; }
         stride = a->mode == 5 ? 8u : 12u;
-        if (count && ((list & 3u) || !region(list, count * stride))) { fault(p, SP_MAP); return 0; }
-        for (k = 0; k < count; ++k) {
-            unsigned char b[12];
-            su_rect *r = &p->rects[i][k];
-            if (!read_bytes(p, list + k * stride, b, stride)) return 0;
-            r->x = little16(b); r->z = little16(b + 2); r->width = little16(b + 4);
-            r->height = a->mode == 5 ? 1 : little16(b + 6);
-        }
+        if (!rect_list(p, a->descriptor, stride, &count, &list)) return 0;
+        for (k = 0; k < count; ++k)
+            if (!read_rect(p, list + k * stride, stride, &p->rects[i][k])) return 0;
         a->rect_count = count;
     }
     return 1;
+}
+
+static int keep_rows(sp_provider *p, const sp_map_header *h, uint32_t descriptor)
+{
+    uint32_t count, list, i;
+    if (!rect_list(p, descriptor, 8, &count, &list)) return 0;
+    for (i = 0; i < count; ++i) {
+        su_rect row;
+        if (!read_rect(p, list + i * 8, 8, &row)) return 0;
+        if (row.x < 0 || row.z < 0 || row.width <= 0 ||
+            (uint32_t)(row.x + row.width) > h->width || (uint32_t)row.z >= h->height) {
+            fault(p, SP_MAP); return 0;
+        }
+        /* Mode 5 retains exactly the listed row spans, independent of radius. */
+        uint32_t start = (uint32_t)row.z * h->width + (uint32_t)row.x;
+        for (uint32_t x = 0; x < (uint32_t)row.width; ++x)
+            p->prior_keep_p2[start + x] |= SU_KEEP_BOTH;
+    }
+    return 1;
+}
+
+static int collect_return_keep(sp_provider *p)
+{
+    float position[4] SP_ALIGN;
+    su_actor a = {0};
+    su_cell center;
+    const sp_map_header *h = &p->geometry;
+    if (!p->refs[1].active) return 1;
+    if (!actor_position(p, p->refs[1].actor, position) || !coordinates(p, position, &a) ||
+        !cell_view(p, h, (uint32_t)a.containing_z * h->width + (uint32_t)a.containing_x, &center))
+        return 0;
+    a.active = 1; a.mode = center.mode; a.extra = center.extra; a.descriptor = center.descriptor;
+    a.near_radius = p->actors[1].near_radius; a.outer_band = p->actors[1].outer_band;
+    if (a.mode == 5) return keep_rows(p, h, a.descriptor) && plan_epoch(p);
+
+    /* Unlike selection enumeration, retention includes the last row/column. */
+    const int64_t radius = (int64_t)a.near_radius + a.outer_band;
+    const int64_t left = a.rounded_x - radius, right = a.rounded_x + radius;
+    const int64_t top = a.rounded_z - radius, bottom = a.rounded_z + radius;
+    for (int32_t z = top > 0 ? (int32_t)top : 0; z < bottom && z < (int32_t)h->height; ++z) {
+        for (int32_t x = left > 0 ? (int32_t)left : 0; x < right && x < (int32_t)h->width; ++x) {
+            const uint32_t index = (uint32_t)z * h->width + (uint32_t)x;
+            su_cell candidate;
+            if (!cell_view(p, h, index, &candidate)) return 0;
+            if (su_p2_keeps(&a, &candidate, x, z)) p->prior_keep_p2[index] |= SU_KEEP_BOTH;
+        }
+    }
+    /* A partial mask on a failed sample is unusable under the sticky fault. */
+    return plan_epoch(p);
 }
 
 static int pure_policy(void *ctx, const su_actor *a, const su_cell *cell,
@@ -372,7 +453,30 @@ static int make_plan(sp_provider *p, const sp_batch_args *args)
     return 1;
 }
 
-static void submit_plan(sp_provider *p)
+static void remember_keep(sp_provider *p, int expose)
+{
+    uint32_t i;
+    if (!p->prior_keep_valid) {
+        for (i = 0; i < p->plan.cell_count; ++i)
+            p->prior_keep_p2[i] = p->plan.keep_p2[i];
+        p->prior_keep_valid = 1;
+        return;
+    }
+    for (i = 0; i < p->plan.cell_count; ++i) {
+        const uint8_t keep = p->prior_keep_p2[i] | p->plan.keep_p2[i];
+        p->prior_keep_p2[i] = keep;
+        if (expose) p->plan.keep_p2[i] = keep;
+    }
+}
+
+typedef struct {
+    sp_admit_plan decide;
+    void *user;
+    sp_admit_tile tile;
+    int require_tile;
+} sp_admission;
+
+static void submit_plan(sp_provider *p, const sp_admission *admission)
 {
     su_tile_iterator it;
     int tile_result;
@@ -396,32 +500,121 @@ static void submit_plan(sp_provider *p)
         args.width = p->tile.width; args.height = p->tile.height;
         args.rounded_x = (uint32_t)p->actors[0].rounded_x; args.rounded_z = (uint32_t)p->actors[0].rounded_z;
         args.containing_x = (uint32_t)p->actors[0].containing_x; args.containing_z = (uint32_t)p->actors[0].containing_z;
+        if (admission && admission->require_tile) {
+            /* Any earlier issued tile has already passed return verification. */
+            const uint32_t last = p->keep_stale ? p->batch_sequence : 0;
+            const int allow = admission->tile ?
+                admission->tile(admission->user, &p->tile, p->iteration, last) : 0;
+            if (p->fault != SP_OK || !plan_epoch(p)) return;
+            if (allow != 1) {
+                if (allow != 0) fault(p, SP_BATCH);
+                else p->admission_denied = last ? SP_ADMISSION_PARTIAL : SP_ADMISSION_DENIED;
+                return;
+            }
+        }
+        /* The first tile contributes its plan without changing the plan the
+         * admission callback saw. Earlier explicit samples may already exist. */
+        if (!p->keep_stale) remember_keep(p, 0);
+        p->keep_stale = 1;
         p->active_batch = ++p->batch_sequence;
         p->active_iteration = p->iteration;
         p->scope_active = 1;
         i = p->config.batch(&args);
         clear_scope(p);
         if (i != 1) { fault(p, SP_BATCH); return; }
-        if (!plan_epoch(p) || p->fault != SP_OK) return;
+        if (p->fault != SP_OK || !plan_epoch(p) || !collect_return_keep(p)) return;
     }
     if (tile_result != 0) { fault(p, SP_BATCH); return; }
+    /* An empty selection can still expose keep bits to the caller. */
+    if (!p->keep_stale) remember_keep(p, 1);
     p->submitted = 1;
 }
 
-void sp_submit(void *ctx, const sp_batch_args *args)
+static void dispatch(void *ctx, const sp_batch_args *args, int require_args,
+                     const sp_admission *admission)
 {
     sp_provider *p = (sp_provider *)ctx;
     if (!enter(p)) return;
-    if (!args) fault(p, SP_BATCH);
-    else if (!p->submitted && make_plan(p, args)) submit_plan(p);
+    if (p->admission_denied) goto done;
+    if (require_args && !args) fault(p, SP_BATCH);
+    else if (!p->submitted && make_plan(p, args)) {
+        if (admission && p->plan.desired_count) {
+            if (p->fault != SP_OK) goto done;
+            if (!admission->decide ||
+                admission->decide(admission->user, &p->plan, p->iteration,
+                                  p->config.width, p->config.height) != 1) {
+                p->admission_denied = SP_ADMISSION_DENIED;
+                goto done;
+            }
+            if (p->fault != SP_OK) goto done;
+        }
+        submit_plan(p, admission);
+    }
+done:
     clear_scope(p); p->busy = 0;
+}
+
+void sp_submit(void *ctx, const sp_batch_args *args) { dispatch(ctx, args, 1, 0); }
+
+void sp_submit_checked(void *ctx, const sp_batch_args *args, sp_admit_plan decide, void *user)
+{
+    const sp_admission admission = {decide, user, 0, 0};
+    dispatch(ctx, args, 1, &admission);
+}
+
+void sp_submit_checked_tiles(void *ctx, const sp_batch_args *args, sp_admit_plan decide,
+                             sp_admit_tile tile, void *user)
+{
+    const sp_admission admission = {decide, user, tile, 1};
+    dispatch(ctx, args, 1, &admission);
+}
+
+static int refresh_p2(sp_provider *p, float saved_pos[4], int32_t saved_coords[4])
+{
+    uint32_t i;
+    for (i = 0; i < 4; ++i) saved_pos[i] = p->position[1][i];
+    saved_coords[0] = p->actors[1].rounded_x;
+    saved_coords[1] = p->actors[1].rounded_z;
+    saved_coords[2] = p->actors[1].containing_x;
+    saved_coords[3] = p->actors[1].containing_z;
+    if (!actor_position(p, p->refs[1].actor, p->position[1]) ||
+        !coordinates(p, p->position[1], &p->actors[1]) || !same_refs(p)) {
+        for (i = 0; i < 4; ++i) p->position[1][i] = saved_pos[i];
+        p->actors[1].rounded_x = saved_coords[0];
+        p->actors[1].rounded_z = saved_coords[1];
+        p->actors[1].containing_x = saved_coords[2];
+        p->actors[1].containing_z = saved_coords[3];
+        return 0;
+    }
+    return 1;
 }
 
 void sp_refresh_keep(void *ctx)
 {
     sp_provider *p = (sp_provider *)ctx;
+    float saved_pos[4];
+    int32_t saved_coords[4];
+    uint32_t i, refreshed_p2 = 0;
     if (!enter(p)) return;
-    (void)make_plan(p, 0);
+    if (!p->snapshot_valid) { fault(p, SP_NO_ITERATION); goto done; }
+    if (!same_refs(p)) goto done;
+    if (p->refs[1].active) {
+        if (!refresh_p2(p, saved_pos, saved_coords)) goto done;
+        refreshed_p2 = 1;
+    }
+    if (!make_plan(p, 0)) {
+        if (refreshed_p2) {
+            for (i = 0; i < 4; ++i) p->position[1][i] = saved_pos[i];
+            p->actors[1].rounded_x = saved_coords[0];
+            p->actors[1].rounded_z = saved_coords[1];
+            p->actors[1].containing_x = saved_coords[2];
+            p->actors[1].containing_z = saved_coords[3];
+        }
+        goto done;
+    }
+    remember_keep(p, 1);
+    p->keep_stale = 0;
+done:
     p->busy = 0;
 }
 
@@ -451,7 +644,8 @@ uint32_t sp_keep_record(void *ctx, uint32_t record)
     uint32_t x, z, layer, current;
     if (!p || p->fault != SP_OK) return 1;
     if (!enter(p)) return 1;
-    if (!p->plan_valid || !plan_epoch(p)) { fault(p, SP_NO_ITERATION); goto hold; }
+    if (p->admission_denied) goto hold;
+    if (!p->plan_valid || p->keep_stale || !plan_epoch(p)) { fault(p, SP_NO_ITERATION); goto hold; }
     if (!word(p, record, &x) || !word(p, record + 4, &z) || !word(p, record + 8, &layer)) goto hold;
     if (x >= p->config.width || z >= p->config.height || layer > 1 ||
         !word(p, p->geometry.table + (z * p->config.width + x) * 24u + layer * 4, &current) || current != record) {
@@ -464,12 +658,18 @@ hold:
     return 1;
 }
 
-void sp_fallback(void *ctx)
+void sp_fallback(void *ctx) { dispatch(ctx, 0, 0, 0); }
+
+void sp_fallback_checked(void *ctx, sp_admit_plan decide, void *user)
 {
-    sp_provider *p = (sp_provider *)ctx;
-    if (!enter(p)) return;
-    if (!p->submitted && make_plan(p, 0)) submit_plan(p);
-    clear_scope(p); p->busy = 0;
+    const sp_admission admission = {decide, user, 0, 0};
+    dispatch(ctx, 0, 0, &admission);
+}
+
+void sp_fallback_checked_tiles(void *ctx, sp_admit_plan decide, sp_admit_tile tile, void *user)
+{
+    const sp_admission admission = {decide, user, tile, 1};
+    dispatch(ctx, 0, 0, &admission);
 }
 
 size_t sp_storage_size(void) { return sizeof(sp_provider); }
