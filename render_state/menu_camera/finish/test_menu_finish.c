@@ -978,6 +978,8 @@ static MenuFinishStatus run_early(EarlyFixture *e, int grant_present, uint32_t f
     return menu_finish_frame_early_copy(&f->state, 2, fade ? 0 : camera, fade, &e->calls, &early);
 }
 
+#include "test_menu_split_bank.inc"
+
 static void early_success(void)
 {
     EarlyFixture e;
@@ -1245,6 +1247,7 @@ int main(int argc, char **argv)
         view_closure();
         refused_handoffs();
         transitions();
+        split_bank_cases();
         early_success();
         early_bad_grants();
         early_failure_and_retry();
@@ -1266,6 +1269,7 @@ int main(int argc, char **argv)
     (void)view_closure;
     (void)refused_handoffs;
     (void)transitions;
+    (void)split_bank_cases;
     (void)early_success;
     (void)early_bad_grants;
     (void)early_failure_and_retry;

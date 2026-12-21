@@ -69,6 +69,54 @@ The synthetic tests link the decision, handoff and late HUD. This caller has
 no runtime wiring and does not establish a native finish, dirty restore,
 graphics completion, or retention guarantee.
 
+## Optional shared render-state bank
+
+An authored split caller can link `menu_split_bank.c` and `bank.c` and use
+the two helpers in its own adapters. Keep the existing callback context;
+in the `draw_view` and `late_packets` adapters, respectively:
+
+```c
+if (menu_split_bank_before_draw(bank, view) != RB_OK) return 0;
+return original_draw(user, frame, base_camera, view, out);
+```
+
+```c
+if (menu_split_bank_before_late(bank, build) != RB_OK) return 0;
+return original_late(user, frame, build);
+```
+
+Use both adapters for the same serialized finish pass and the same bank.
+Before opting in, require an actual successful `rb_init` result; an alias
+refusal can leave the object untouched. The bank must be idle and fault-free
+at the first draw. Capture the base after once-only global maintenance and
+before either view mutates it. The view-1 adapter runs only after the first
+view's finish, HUD binding, drain and current checks. It saves P1 and restores
+the base. The split late adapter restores P1 and ends the bank before any
+original late packets. Fullscreen and fade skip perform no bank operations.
+
+Supply a complete, immutable range plan for the owned values in question and
+hold actual exclusion and lifetimes through the pass. The bank copies whole
+aligned 32-bit words, with at most 1,024 original range records. Do not use
+it for masked fields or infer which values to include. Keep renderer/caller
+state, control objects and bank storage outside the targets, including the
+callback context, allocation and ownership records, and finish, HUD, copy and
+submission state. See [bank storage and authority](../../README.md#storage-and-authority).
+Every bank operation calls its own authoritative, synchronous, non-yielding
+fence and lifetime checks. A draw return, finish or drain does not establish
+bank completion. Neither adapter may yield or reenter.
+
+On failure, return directly to the finish caller so its terminal hold applies.
+Preserve the bank, snapshots and any partially written targets; do not issue
+further work, cancel, roll back, retry or repair in an adapter. A HUD binding
+refusal blocks continuation; an ordinary vitals snapshot refusal can omit
+the bars and still allow the pass. Neither helper participates in copy
+scheduling: an acknowledged early copy of the prior image remains complete
+even if the current split fails.
+
+The finish fixture exercises the bank adapters in
+`python -m pytest -q tests/test_menu_camera_decision.py`, including the
+optimized and sanitized host runs and optional R5900 link (`SOTC_EE_CC`).
+
 ## Optional earlier display slot
 
 `menu_finish_frame_early_copy` is a separate entry, never selected by

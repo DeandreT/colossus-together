@@ -12,6 +12,8 @@ from game.render_packets import split_display_copy
 from local_config import ee_tool
 
 SOURCE = Path(__file__).resolve().parents[1] / "render_state" / "menu_camera"
+SPLIT_BANK = SOURCE / "finish" / "menu_split_bank.c"
+BANK_SOURCES = (SOURCE.parent / "bank.c", SPLIT_BANK)
 DECISION = SOURCE / "menu_camera_decision.c"
 SHADOW_GEOMETRY = SOURCE / "shadow_geometry.c"
 HANDOFF = SOURCE / "handoff" / "frame_handoff.c"
@@ -54,9 +56,10 @@ def test_menu_camera_host(tmp_path, sanitize, sources):
         flags += ["-fPIE", "-pie"]
 
     executable = tmp_path / "test-menu-camera"
+    linked_sources = (*sources, *BANK_SOURCES) if FINISH_TEST in sources else sources
     subprocess.run(
         [compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", *flags,
-         *INCLUDES, *map(str, sources), "-o", str(executable)],
+         *INCLUDES, *map(str, linked_sources), "-o", str(executable)],
         check=True,
     )
     result = subprocess.run([str(executable)], check=False, env=env)
@@ -118,6 +121,18 @@ def check_copy_packet_oracle(executable, env):
         assert actual == expected_copy_packet(*case), (case, actual)
 
 
+def compile_ee_object(compiler, source, tmp_path):
+    obj = tmp_path / (source.stem + ".o")
+    subprocess.run(
+        [compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+         "-mabi=eabi", "-mlong32", "-mgp64", "-march=r5900", "-G0",
+         "-mno-abicalls", "-fno-pic", "-ffreestanding", "-fno-builtin",
+         *INCLUDES, "-c", str(source), "-o", str(obj)],
+        check=True,
+    )
+    return str(obj)
+
+
 def test_menu_camera_freestanding_ee(tmp_path):
     compiler = shutil.which(str(ee_tool("gcc")))
     if not compiler:
@@ -128,23 +143,20 @@ def test_menu_camera_freestanding_ee(tmp_path):
         DECISION, SHADOW_GEOMETRY, HANDOFF, COPY_LAYOUT, COPY_PACKET, LATE_HUD,
         HUD_HELPER, FINISH,
     ):
-        obj = tmp_path / (source.stem + ".o")
-        subprocess.run(
-            [compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
-             "-mabi=eabi", "-mlong32", "-mgp64", "-march=r5900", "-G0",
-             "-mno-abicalls", "-fno-pic", "-ffreestanding", "-fno-builtin",
-             *INCLUDES, "-c", str(source), "-o", str(obj)],
-            check=True,
-        )
-        objects.append(str(obj))
+        objects.append(compile_ee_object(compiler, source, tmp_path))
 
+    bank_objects = {source: compile_ee_object(compiler, source, tmp_path) for source in BANK_SOURCES}
     combined = tmp_path / "menu_camera_finish.o"
     linker = subprocess.check_output([compiler, "-print-prog-name=ld"], text=True).strip()
     subprocess.run(
-        [linker, "-m", "elf32lr5900", "-r", *objects, "-o", str(combined)],
+        [linker, "-m", "elf32lr5900", "-r", *objects, *bank_objects.values(), "-o", str(combined)],
         check=True,
     )
     nm = subprocess.check_output([compiler, "-print-prog-name=nm"], text=True).strip()
+    bank_imports = subprocess.check_output([nm, "-u", bank_objects[SPLIT_BANK]], text=True)
+    assert sorted(line.split()[-1] for line in bank_imports.splitlines()) == [
+        "rb_begin_frame", "rb_capture_p1", "rb_end_frame", "rb_restore_base", "rb_restore_p1",
+    ], bank_imports
     for obj in (objects[0], objects[1], str(combined)):
         undefined = subprocess.check_output([nm, "-u", obj], text=True)
         assert not undefined.strip(), undefined
