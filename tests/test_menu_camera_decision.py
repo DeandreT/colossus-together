@@ -20,6 +20,8 @@ HUD_TARGET_GROUP = SOURCE / "late_hud" / "hud_target_group.c"
 SPLIT_SETUP = SOURCE / "finish" / "split_setup_packet.c"
 SPLIT_COLOR = SOURCE / "finish" / "split_color.c"
 SPLIT_SETUP_TEST = SPLIT_SETUP.with_name("test_split_setup_packet.c")
+CAMERA_OBSTRUCTION = SOURCE / "obstruction" / "camera_obstruction.c"
+CAMERA_OBSTRUCTION_TEST = CAMERA_OBSTRUCTION.with_name("test_camera_obstruction.c")
 SPLIT_BANK = SOURCE / "finish" / "menu_split_bank.c"
 BANK_SOURCES = (SOURCE.parent / "bank.c", SPLIT_BANK)
 DECISION = SOURCE / "menu_camera_decision.c"
@@ -58,14 +60,15 @@ def run_menu_camera_host(tmp_path, sanitize, sources):
 
     flags = ["-O2"]
     env = os.environ.copy()
+    pie_fixture = FINISH_TEST in sources or CAMERA_OBSTRUCTION_TEST in sources
     if sanitize:
         flags = ["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
-        if sys.platform == "linux" and FINISH_TEST not in sources:
+        if sys.platform == "linux" and not pie_fixture:
             flags += ["-fno-pie", "-no-pie"]
         env["ASAN_OPTIONS"] = "halt_on_error=1"
         env["UBSAN_OPTIONS"] = "halt_on_error=1:print_stacktrace=1"
     if sys.platform == "linux" and (
-        FINISH_TEST in sources or (not sanitize and sources[-1] in (HUD_TEST, SPLIT_SETUP_TEST))
+        pie_fixture or (not sanitize and sources[-1] in (HUD_TEST, SPLIT_SETUP_TEST))
     ):
         flags += ["-fPIE", "-pie"]
 
@@ -105,6 +108,11 @@ def test_split_setup_packet_host(tmp_path, sanitize):
         (DECISION, SHADOW_GEOMETRY, HANDOFF, COPY_LAYOUT, COPY_PACKET,
          LATE_HUD, HUD_HELPER, FINISH, *BANK_SOURCES, SPLIT_SETUP, SPLIT_SETUP_TEST),
     )
+
+
+@pytest.mark.parametrize("sanitize", [False, True], ids=["optimized", "sanitized"])
+def test_camera_obstruction_host(tmp_path, sanitize):
+    run_menu_camera_host(tmp_path, sanitize, (CAMERA_OBSTRUCTION, CAMERA_OBSTRUCTION_TEST))
 
 
 def expected_copy_packet(width, height, source, destination):
@@ -192,6 +200,8 @@ def test_menu_camera_freestanding_ee(tmp_path):
     objects.insert(6, compile_ee_object(compiler, HUD_CT32, tmp_path))
     objects.insert(7, compile_ee_object(compiler, HUD_TARGET_GROUP, tmp_path))
     objects.insert(8, compile_ee_object(compiler, SPLIT_COLOR, tmp_path))
+    obstruction = compile_ee_object(compiler, CAMERA_OBSTRUCTION, tmp_path)
+    objects.insert(9, obstruction)
     bank_objects = {source: compile_ee_object(compiler, source, tmp_path) for source in BANK_SOURCES}
     combined = tmp_path / "menu_camera_finish.o"
     linker = subprocess.check_output([compiler, "-print-prog-name=ld"], text=True).strip()
@@ -200,8 +210,10 @@ def test_menu_camera_freestanding_ee(tmp_path):
         check=True,
     )
     nm = subprocess.check_output([compiler, "-print-prog-name=nm"], text=True).strip()
-    for helper in (recorder, hud_writer, hud_restore):
+    for helper in (recorder, hud_writer, hud_restore, obstruction):
         assert not subprocess.check_output([nm, "-u", helper], text=True).strip()
+    exports = subprocess.check_output([nm, "-g", "--defined-only", str(combined)], text=True)
+    assert any(line.split()[-1] == "camera_obstruction_eye" for line in exports.splitlines() if line)
     bank_imports = subprocess.check_output([nm, "-u", bank_objects[SPLIT_BANK]], text=True)
     assert sorted(line.split()[-1] for line in bank_imports.splitlines()) == [
         "rb_begin_frame", "rb_capture_p1", "rb_end_frame", "rb_restore_base", "rb_restore_p1",

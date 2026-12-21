@@ -85,3 +85,19 @@ lifetime, ordering, cache visibility, and base-camera proof. This is a
 CPU-only builder and checker with no active caller. HUD and blend paths do
 not inherit the setup; each has its own context, origin and restoration
 obligations.
+
+## Optional camera obstruction eye
+
+Inside the actual split `draw_view`, supply the requested orbit and fresh
+first-hit or clear evidence for its exact target-to-eye segment and view.
+Independently verify the current frame, identity, actor and camera
+incarnations, and hold those bindings and the orbit through the draw.
+`camera_obstruction_eye` returns only a private candidate eye. It preserves
+the requested eye for a clear segment and conservatively checks the
+minimum distance against the final stored coordinates on either path.
+
+Revalidate the live binding and orbit immediately before using the eye.
+Keep the supplied base camera, orbit, up and direction unchanged. If
+evidence is unavailable or the check refuses, fail the view without
+updating the camera or drawing. The helper does not query the scene,
+certify swept-volume clearance, or supply runtime or native authority.
