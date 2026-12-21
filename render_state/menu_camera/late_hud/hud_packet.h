@@ -31,11 +31,22 @@ void hud_packet_begin(HudPacketWriter *);
 void hud_packet_reg(HudPacketWriter *, uint64_t reg, uint64_t value);
 void hud_packet_end(HudPacketWriter *);
 
-/* Take once at the verified drain. A positive QW count includes the tag
+/* Take once at the verified drain for independently verified context 1.
+ * A positive QW count includes the tag
  * (P1 15/18/21, P2 18/21/24); set the actual length in place before any
  * exposure. Zero means no HUD began (a normal skip, e.g. no snapshot).
  * On -1, withhold the whole group and fail via drain. Reuse storage only
  * after the last reader. This encodes bytes only and grants no issue authority. */
 int hud_packet_take(HudPacketWriter *);
+
+/* Same take contract with a caller-verified context (1 or 2). Authorize the
+ * exact local HUD context, DC, offsets and target masks independently of the
+ * scene and view index. Protect global and selected-context state through
+ * full setup, the reserved HUD and full restoration. Forward the complete,
+ * unmodified original callback stream: this validates it before retargeting
+ * TEST, ALPHA and PRIM.CTXT. An unproved/invalid context (pass 0 if unknown)
+ * fails begun work without a valid tag; no HUD begun still skips. There is
+ * no retry, cache, resource lifetime or issue authority. */
+int hud_packet_take_for_context(HudPacketWriter *, unsigned context);
 
 #endif

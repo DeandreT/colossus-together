@@ -13,6 +13,7 @@ typedef struct {
     HudPacketWriter writer;
     _Alignas(16) uint8_t backing[26 * HUD_PACKET_QWORD_BYTES];
     unsigned caps[2], regs[2], snapshots[2], chains[2], packets[2], refuse;
+    const unsigned *contexts;
 } HudTestFixture;
 
 static void hud_test_add(HudTestStream *s, uint64_t id, uint64_t value)
@@ -66,16 +67,21 @@ static void hud_test_tag_clear(const uint8_t *p)
     hud_test_bytes(p + 8, 0);
 }
 
-static void hud_test_validate(const uint8_t *p, unsigned n, const HudTestStream *s)
+static void hud_test_payload(const uint8_t *p, const HudTestStream *s)
 {
-    assert(n == s->count + 1);
-    hud_test_bytes(p, UINT64_C(0x1000000000008000) + s->count);
-    hud_test_bytes(p + 8, 14);
     for (unsigned i = 0; i < s->count; ++i) {
         p += 16;
         hud_test_bytes(p, s->data[i].value);
         hud_test_bytes(p + 8, s->data[i].id);
     }
+}
+
+static void hud_test_validate(const uint8_t *p, unsigned n, const HudTestStream *s)
+{
+    assert(n == s->count + 1);
+    hud_test_bytes(p, UINT64_C(0x1000000000008000) + s->count);
+    hud_test_bytes(p + 8, 14);
+    hud_test_payload(p, s);
 }
 
 static void hud_test_canary(const uint8_t *area, unsigned from, unsigned to)
@@ -152,30 +158,42 @@ static int hud_test_drain(void *user, const LateHudView *view)
     const unsigned index = view->view;
     const int hide = !f->cases[index].ready ||
                      !isfinite(f->cases[index].vitals.hp) || !isfinite(f->cases[index].vitals.grip);
-    const int refused = index == 1 && f->refuse;
+    const unsigned context = f->contexts ? f->contexts[index] : 1u;
+    const int refused = (index == 1 && f->refuse) || (context != 1u && context != 2u);
     const uint8_t *packet = f->backing + 16;
     assert(index < 2 && f->snapshots[index] == 1 && f->base.layer == 7 && !f->base.builder);
     assert(f->chains[index] == (hide ? 0u : 2u));
     hud_test_tag_clear(packet);
-    const int words = hud_packet_take(&f->writer);
+    if (f->contexts && !hide) hud_test_payload(packet, &f->expect);
+    const int words = f->contexts ? hud_packet_take_for_context(&f->writer, context) :
+                                   hud_packet_take(&f->writer);
     assert(hud_packet_take(&f->writer) == -1);
+    if (f->contexts) assert(hud_packet_take_for_context(&f->writer, 2) == -1);
     if (hide || refused) {
         assert(words == (hide ? 0 : -1));
         hud_test_tag_clear(packet);
+        if (f->contexts && !hide) hud_test_payload(packet, &f->expect);
     } else {
         const HudTestCase c = f->cases[index];
         assert(words == 15 + 3 * ((int)index + !!c.hp + !!c.grip));
-        hud_test_validate(packet, (unsigned)words, &f->expect);
+        HudTestStream expected = f->expect;
+        if (context == 2u) {
+            expected.data[0].id = 0x48;     /* TEST_2 */
+            expected.data[3].id = 0x43;     /* ALPHA_2 */
+            expected.data[4].value = 0x246; /* PRIM.CTXT */
+        }
+        hud_test_validate(packet, (unsigned)words, &expected);
         f->packets[index] = (unsigned)words;
     }
     assert(f->regs[index] == (hide ? 0u : f->expect.count));
     hud_test_canary(f->backing, 0, 16);
     hud_test_canary(f->backing, 16 * (1 + (hide ? 1 : f->caps[index])), sizeof f->backing);
     assert(drain_view(user, view));
-    return !refused;
+    return words >= 0;
 }
 
-static void hud_test_frame(HudTestCase p1, HudTestCase p2, unsigned refuse)
+static void hud_test_frame(HudTestCase p1, HudTestCase p2, unsigned refuse,
+                           const unsigned contexts[2], int expect_hold)
 {
     HudTestFixture f = {0};
     MenuFinishCallbacks calls = setup(&f.base);
@@ -189,10 +207,11 @@ static void hud_test_frame(HudTestCase p1, HudTestCase p2, unsigned refuse)
     f.cases[0] = p1;
     f.cases[1] = p2;
     f.refuse = refuse;
+    f.contexts = contexts;
     memset(f.backing, 0xa5, sizeof f.backing);
     const MenuFinishStatus result = menu_finish_frame(&f.base.state, 1, camera, 0, &calls);
     assert(f.base.state.hud.attempted_frame == 1 && f.base.state.hud.attempted_views == 3);
-    if (refuse) {
+    if (expect_hold) {
         TRACE(&f.base, SPLIT_EVENTS);
         assert(result == MENU_FINISH_BUILD_FAILED && !f.base.submitted.submission_id &&
                f.base.state.handoff.phase == MCH_EMPTY && f.packets[0] && !f.packets[1]);
@@ -235,6 +254,29 @@ static void hud_test_reject(enum HudTestDefect defect)
     else hud_test_canary(area, 16, sizeof area);
 }
 
+static void hud_test_reject_substituted(unsigned context)
+{
+    _Alignas(16) uint8_t area[HUD_PACKET_MAX_QWORDS * HUD_PACKET_QWORD_BYTES];
+    uint8_t before[sizeof area];
+    HudPacketWriter writer;
+    HudTestStream substituted = hud_test_expected(1, 30, 90);
+    substituted.data[0].id = 0x48;
+    substituted.data[3].id = 0x43;
+    substituted.data[4].value = 0x246;
+    memset(area, 0xa5, sizeof area);
+    hud_packet_prepare(&writer, area, HUD_PACKET_MAX_QWORDS, 1,
+                       dc[1][0x60 / 4], dc[1][0x64 / 4]);
+    hud_packet_begin(&writer);
+    for (unsigned i = 0; i < substituted.count; ++i)
+        hud_packet_reg(&writer, substituted.data[i].id, substituted.data[i].value);
+    hud_packet_end(&writer);
+    memcpy(before, area, sizeof before);
+    assert(hud_packet_take_for_context(&writer, context) == -1);
+    assert(hud_packet_take(&writer) == -1);
+    assert(memcmp(before, area, sizeof before) == 0);
+    hud_test_tag_clear(area);
+}
+
 static void hud_packet_cases(void)
 {
     const uint32_t offsets[2][2] = {
@@ -256,10 +298,17 @@ static void hud_packet_cases(void)
         {{{128, 128, INFINITY, 128}, 0, 0, 1}, {{128, 128, 128, 128}, 0, 0, 0}},
     };
     for (unsigned i = 0; i < sizeof tests / sizeof tests[0]; ++i)
-        hud_test_frame(tests[i][0], tests[i][1], 0);
-    hud_test_frame(tests[0][0], tests[0][1], 1);
+        hud_test_frame(tests[i][0], tests[i][1], 0, NULL, 0);
+    hud_test_frame(tests[0][0], tests[0][1], 1, NULL, 1);
     for (enum HudTestDefect defect = HUD_TEST_OMIT_TICK; defect <= HUD_TEST_UNALIGNED; ++defect)
         hud_test_reject(defect);
+    hud_test_frame(tests[6][0], tests[6][1], 0, (const unsigned[]){1, 2}, 0);
+    hud_test_frame(tests[4][0], tests[4][1], 0, (const unsigned[]){2, 1}, 0);
+    hud_test_frame(tests[7][0], tests[8][1], 0, (const unsigned[]){0, 3}, 0);
+    hud_test_frame(tests[6][0], tests[6][1], 0, (const unsigned[]){2, 0}, 1);
+    hud_test_frame(tests[6][0], tests[6][1], 0, (const unsigned[]){1, 3}, 1);
+    hud_test_reject_substituted(1);
+    hud_test_reject_substituted(2);
     for (unsigned view = 0; view < 2; ++view) {
         dc[view][0x60 / 4] = offsets[view][0];
         dc[view][0x64 / 4] = offsets[view][1];

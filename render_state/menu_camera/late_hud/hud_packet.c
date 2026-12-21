@@ -104,14 +104,26 @@ static int complete(const HudPacketWriter *w)
     return p == end;
 }
 
-int hud_packet_take(HudPacketWriter *w)
+int hud_packet_take_for_context(HudPacketWriter *w, unsigned context)
 {
     const unsigned phase = w->phase;
     w->phase = TAKEN;
     if (phase == IDLE) return 0;
-    if (phase != CLOSED || !complete(w)) return -1;
+    if (phase != CLOSED || (context != 1u && context != 2u) || !complete(w)) return -1;
+
+    if (context == 2u) {
+        /* complete() proved the original TEST_1, ALPHA_1 and PRIM entries. */
+        put64(w->bytes + 1 * HUD_PACKET_QWORD_BYTES + 8, 0x48); /* TEST_2 */
+        put64(w->bytes + 4 * HUD_PACKET_QWORD_BYTES + 8, 0x43); /* ALPHA_2 */
+        put64(w->bytes + 5 * HUD_PACKET_QWORD_BYTES, 0x46u | (1u << 9)); /* PRIM.CTXT */
+    }
     /* One PACKED A+D register, EOP=1, NLOOP excludes the tag. */
-    put64(w->bytes, UINT64_C(0x1000000000008000) | w->writes);
     put64(w->bytes + 8, 0x0e);
+    put64(w->bytes, UINT64_C(0x1000000000008000) | w->writes);
     return (int)w->writes + 1;
+}
+
+int hud_packet_take(HudPacketWriter *w)
+{
+    return hud_packet_take_for_context(w, 1u);
 }

@@ -51,5 +51,14 @@ A positive length includes the GIF tag: P1 uses 15/18/21 quadwords and
 P2 uses 18/21/24. No snapshot is a normal skip. A transport failure
 withholds the whole group and fails the pass through drain.
 
+At that drain use `hud_packet_take_for_context` with the independently
+verified LOCAL HUD target, including its context, DC, offsets and masks.
+Do not infer the target from the scene or player pad. Keep the full setup,
+reserved packet and full restoration private and ordered through take.
+Forward the original callbacks unchanged; the writer selects the
+context-specific entries at take. `hud_packet_take` remains context 1.
+Use context 0 if proof is missing: begun work fails without a valid tag
+or retry, while a missing snapshot still skips normally.
+
 Reuse storage only after the last reader. The writer issues nothing and
-does not establish authority, lifetime or completion.
+does not draw or establish authority, lifetime or completion.
