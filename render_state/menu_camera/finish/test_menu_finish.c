@@ -3,7 +3,7 @@
 #endif
 
 #include "menu_finish.h"
-#include "copy_layout.h"
+#include "copy_packet.h"
 
 #include <assert.h>
 #include <inttypes.h>
@@ -611,6 +611,7 @@ static void refused_handoffs(void)
 
 static CopySurface next_surface, frozen;
 static CopySplitPlan observed;
+static CopyPacket observed_packet;
 static CopyRoute route;
 static int check_metadata;
 static uint64_t last_layout_id = 1000;
@@ -622,6 +623,12 @@ static void rejected(const MchState *handoff, const MchSourceLease *lease, const
     memcpy(&before, &plan, sizeof before);
     assert(copy_layout_plan(handoff, lease, surface, &plan) == COPY_ROUTE_REJECTED);
     assert(memcmp(&plan, &before, sizeof plan) == 0);
+
+    CopyPacket packet, packet_before;
+    memset(&packet, 0xa5, sizeof packet);
+    memcpy(&packet_before, &packet, sizeof packet);
+    assert(copy_packet_build(handoff, lease, surface, &packet) == COPY_ROUTE_REJECTED);
+    assert(memcmp(&packet, &packet_before, sizeof packet) == 0);
 }
 
 static void mismatches(const MchState *handoff, const MchSourceLease *lease)
@@ -692,11 +699,15 @@ static uint32_t plan_copy(void *user, const MchSubmission *prior, const MchSourc
 {
     Fixture *f = user;
     CopySplitPlan before;
+    CopyPacket packet_before;
     memset(&observed, 0x5a, sizeof observed);
     memcpy(&before, &observed, sizeof before);
+    memset(&observed_packet, 0x5a, sizeof observed_packet);
+    memcpy(&packet_before, &observed_packet, sizeof packet_before);
     assert(prior->submission_id == frozen.submitted.submission_id);
     if (check_metadata) {
         if (prior->build == MCH_BUILD_SPLIT) {
+            assert(copy_packet_build(&f->state.handoff, lease, &frozen, NULL) == COPY_ROUTE_REJECTED);
             mismatches(&f->state.handoff, lease);
         } else {
             CopySurface bad = frozen;
@@ -704,8 +715,15 @@ static uint32_t plan_copy(void *user, const MchSubmission *prior, const MchSourc
             rejected(&f->state.handoff, lease, &bad);
         }
     }
-    route = copy_layout_plan(&f->state.handoff, lease, &frozen, &observed);
-    if (route != COPY_ROUTE_SPLIT) assert(memcmp(&observed, &before, sizeof before) == 0);
+    MchState handoff_before;
+    memcpy(&handoff_before, &f->state.handoff, sizeof handoff_before);
+    route = copy_packet_build(&f->state.handoff, lease, &frozen, &observed_packet);
+    assert(memcmp(&f->state.handoff, &handoff_before, sizeof handoff_before) == 0);
+    assert(copy_layout_plan(&f->state.handoff, lease, &frozen, &observed) == route);
+    if (route != COPY_ROUTE_SPLIT) {
+        assert(memcmp(&observed, &before, sizeof before) == 0);
+        assert(memcmp(&observed_packet, &packet_before, sizeof packet_before) == 0);
+    }
     if (route == COPY_ROUTE_REJECTED) return 0;
     return copy(user, prior, lease);
 }
@@ -731,6 +749,7 @@ static void transitions(void)
     Fixture f;
     const MenuFinishCallbacks calls = setup_copy(&f);
     next_surface = geometry(512, 448, 224, 280, 0);
+    f.words[0x14 / 4] = 512;
     check_metadata = 1;
     assert(run(&f, &calls, 1, 0) == MENU_FINISH_OK);
     TRACE(&f, SPLIT_EVENTS, LATE, SUBMIT);
@@ -750,6 +769,7 @@ static void transitions(void)
     rejected(&f.state.handoff, &unissued, &frozen); /* Old issue is no longer live. */
 
     f.evidence.pause_flags = 0;
+    f.words[0x14 / 4] = 640;
     ++f.evidence.identity_gen;
     assert(run(&f, &calls, 3, 0) == MENU_FINISH_OK && route == COPY_ROUTE_FULLSCREEN);
     TRACE(&f, SPLIT_EVENTS, LATE, PROOF, COPY, SUBMIT);
@@ -764,9 +784,11 @@ static void transitions(void)
     check_metadata = 0;
     f.fault = STALE_LEASE;
     route = COPY_ROUTE_FADE_ONLY;
+    const CopyPacket packet_before = observed_packet;
     assert(run(&f, &calls, 6, 1) == MENU_FINISH_COPY_FAILED);
     TRACE(&f, LATE, OUTER, PROOF);
-    assert(route == COPY_ROUTE_FADE_ONLY); /* Handoff stopped before planner dispatch. */
+    assert(route == COPY_ROUTE_FADE_ONLY); /* Handoff stopped before packet building. */
+    assert(memcmp(&observed_packet, &packet_before, sizeof packet_before) == 0);
 }
 
 static void oracle_cases(void)
@@ -788,13 +810,9 @@ static void oracle_cases(void)
         } else {
             assert(status == MENU_FINISH_OK && route == COPY_ROUTE_SPLIT);
             TRACE(&f, LATE, OUTER, PROOF, COPY, SUBMIT);
-            printf("split");
-            for (unsigned index = 0; index < 2; ++index) {
-                const CopyRectangle *r = &observed.view[index];
-                printf(" %" PRIu32 " %" PRIu32 " %" PRIu32 " %" PRIu32 " %" PRIu32,
-                       r->source_page, r->destination_page, r->destination_y, r->width, r->height);
-            }
-            puts("");
+            for (unsigned index = 0; index < COPY_PACKET_BYTES; ++index)
+                printf("%02x", (unsigned)observed_packet.bytes[index]);
+            putchar('\n');
         }
     }
     assert(fields == EOF && feof(stdin));

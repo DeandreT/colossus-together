@@ -83,10 +83,17 @@ availability of the destination. The helper cannot detect changes to backing
 or geometry hidden behind unchanged identities, or establish rendering, copy
 completion or ownership. Rejection leaves output untouched.
 
+Callers that need the ordinary split-display packet can use `copy_packet_build`
+from `copy_packet.h` with the same issued handoff, lease, and frozen surface.
+It calls the layout helper and writes the 160-byte CT32 packet into a caller-owned
+`CopyPacket` (16-byte alignment) only for the split route. The other routes
+retain their meaning and leave the packet untouched. The caller must keep the
+output separate from the inputs and manage its storage and any subsequent use.
+
 ## Tests
 
 The host tests drive the menu-camera decision with synthetic proof objects.
 They cover pause transitions, source reuse and reservation after an identity
-change. Copy rectangles and bounds are compared against the repository's
-split display copy packet builder. These checks do not establish native GPU
-completion or source retention.
+change. The finish fixture compares full packet bytes and bounds against the
+repository's Python split display copy packet builder. These checks do not
+establish native GPU completion or source retention.
