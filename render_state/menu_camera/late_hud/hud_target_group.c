@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "hud_target_group.h"
 
-enum { QW = HUD_PACKET_QWORD_BYTES, TARGET_WORDS = 4, PAGE_COUNT = 512, HALF_PAGES = 56 };
+enum { QW = HUD_PACKET_QWORD_BYTES, TARGET_WORDS = 4, PAGE_COUNT = 512, HALF_PAGES = 56, Z24_PSM = 1u << 24 };
 enum { NO_CHAIN, SETUP_CHAIN, STREAM, STREAM_DONE, BOTH_CHAINS, INVALID, TAKEN };
 
 static void ad(uint8_t *p, unsigned reg, uint64_t word)
@@ -93,7 +93,7 @@ void hud_target_group_end(HudTargetGroup *g)
 }
 
 static int take(HudTargetGroup *g, const LateHudView *finished, const HudTargetProof *proof,
-                const HudSavedTargets *saved, const LateHudAttempt *attempt, int checked)
+                const HudSavedTargets *saved, const LateHudAttempt *attempt, int checked, uint32_t depth_psm)
 {
     if (!g || g->stage == TAKEN) return -1;
     const unsigned stage = g->stage;
@@ -118,6 +118,9 @@ static int take(HudTargetGroup *g, const LateHudView *finished, const HudTargetP
     if (!proof || !saved || !same_binding(&live, &proof->binding) ||
         !same_binding(&live, &saved->binding) || saved->context != proof->hud.context ||
         !valid_layout(proof)) return -1;
+    /* A Z24 restore may use a different ZBP or mask than temporary setup.
+     * All bits other than ZBP and ZMSK must be exactly the Z24 wire nibble. */
+    if (depth_psm && (saved->zbuf & ~UINT64_C(0x00000001000001ff)) != depth_psm) return -1;
 
     const int count = hud_ct32_take_matching(&g->writer, &proof->hud, fills);
     if (count <= 0) return -1;
@@ -135,7 +138,7 @@ static int take(HudTargetGroup *g, const LateHudView *finished, const HudTargetP
      * validated HUD payload stays where hud_ct32_take left it. */
     ad(base + QW, 0x4c + bank, proof->color_page[view] | (UINT64_C(8) << 16) |
                                (UINT64_C(0xff000000) << 32));
-    ad(base + 2 * QW, 0x4e + bank, proof->depth_page[view] | (UINT64_C(1) << 32));
+    ad(base + 2 * QW, 0x4e + bank, proof->depth_page[view] | depth_psm | (UINT64_C(1) << 32));
     ad(base + 3 * QW, 0x18 + bank, proof->hud.offset_x | ((uint64_t)proof->hud.offset_y << 32));
     ad(hud, 0x40 + bank, (UINT64_C(511) << 16) | (UINT64_C(223) << 48));
     ad(restore, 0x4c + bank, saved->frame);
@@ -150,16 +153,30 @@ static int take(HudTargetGroup *g, const LateHudView *finished, const HudTargetP
 int hud_target_group_take(HudTargetGroup *g, const LateHudView *finished,
                           const HudTargetProof *proof, const HudSavedTargets *saved)
 {
-    return take(g, finished, proof, saved, NULL, 0);
+    return take(g, finished, proof, saved, NULL, 0, 0);
+}
+
+static int take_checked(HudTargetGroup *g, const LateHudView *finished,
+                         const HudTargetProof *proof, const HudSavedTargets *saved,
+                         const LateHudAttempt *attempt, uint32_t depth_psm)
+{
+    if (!g || g->stage == TAKEN) return -1;
+    const int count = take(g, finished, proof, saved, attempt, 1, depth_psm);
+    /* Consume the inner writer even when binding or outcome refused early. */
+    if (count < 0) (void)hud_ct32_take(&g->writer, NULL);
+    return count;
 }
 
 int hud_target_group_take_checked(HudTargetGroup *g, const LateHudView *finished,
                                   const HudTargetProof *proof, const HudSavedTargets *saved,
                                   const LateHudAttempt *attempt)
 {
-    if (!g || g->stage == TAKEN) return -1;
-    const int count = take(g, finished, proof, saved, attempt, 1);
-    /* Consume the inner writer even when binding or outcome refused early. */
-    if (count < 0) (void)hud_ct32_take(&g->writer, NULL);
-    return count;
+    return take_checked(g, finished, proof, saved, attempt, 0);
+}
+
+int hud_target_group_take_checked_z24(HudTargetGroup *g, const LateHudView *finished,
+                                      const HudTargetProof *proof, const HudSavedTargets *saved,
+                                      const LateHudAttempt *attempt)
+{
+    return take_checked(g, finished, proof, saved, attempt, Z24_PSM);
 }

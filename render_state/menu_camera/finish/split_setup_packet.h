@@ -60,4 +60,14 @@ int split_setup_packet_check(const McdState *, const LateHudFrame *current,
                              uint32_t requested_view, const LateHudView *active,
                              const SplitSetupExpectation *, const void *bytes, size_t length);
 
+/* Same contracts, except these entries attest independently verified CT32/Z24
+ * pairs: both depth spans are Z24, and the selected context uses that format.
+ * Use fresh evidence for each call. Each span still occupies 56 GS pages. */
+int split_setup_packet_build_z24(const McdState *, const LateHudFrame *current,
+                                 uint32_t requested_view, const LateHudView *active,
+                                 const SplitSetupExpectation *, SplitSetupPacket *out);
+int split_setup_packet_check_z24(const McdState *, const LateHudFrame *current,
+                                 uint32_t requested_view, const LateHudView *active,
+                                 const SplitSetupExpectation *, const void *bytes, size_t length);
+
 #endif

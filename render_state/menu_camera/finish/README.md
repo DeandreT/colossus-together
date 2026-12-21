@@ -115,6 +115,19 @@ and display window, and independent completion and source rights through
 the last read. This association adds no submission path, grants no
 rights, and does not cover other split paths or optional effects.
 
+The default setup and checked HUD entries use Z32. Use the explicit
+Z24 entries only with fresh proof of both Z24 depth spans, the selected
+context, and current ownership. For a direct Z24 pass, use Z24 throughout
+scene setup, packet validation and checked HUD drains. A positive HUD
+take masks temporary depth writes and restores the exact independently
+observed ZBUF word for that context, including its page and mask. A proven
+no-stream skip needs no target proof. A format mismatch or failed mandatory
+take holds the current pass without exposing either HUD group.
+
+The optional read-only blend association checks the current LOCAL draw
+binding, both ordered color pages and the pass depth mode after checked
+scene setup and before finish/HUD. It supplies no target or issue rights.
+
 ### Full fade before UI
 
 An affirmative skip takes no camera and does not restore the ordinary

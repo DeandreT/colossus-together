@@ -161,6 +161,7 @@ MenuFinishStatus menu_finish_slots_begin(MenuFinishSlots *, MenuFinishState *,
                                          const MenuFinishCallbacks *, const MenuEarlyCopy *early,
                                          MenuSlotOwner owns);
 #define MENU_FINISH_HAS_CHECKED_HUD_SLOTS 1
+#define MENU_FINISH_HAS_SPLIT_COLOR_BLEND_MATCH 1
 /* Same slots and early-copy rules, with the checked HUD drain contract above.
  * Two disjoint records are required; initialized after successful entry and
  * used only within begin. Initial NOT_READY leaves them untouched. A refused

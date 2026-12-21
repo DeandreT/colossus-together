@@ -9,7 +9,8 @@ enum {
     STATE_DC = 0xe4 / 4, STATE_ACTOR = 0x140 / 4, STATE_VIEW = 0x14c / 4,
     GS_PRIM = 0x00, GS_XYOFFSET_1 = 0x18, GS_PRMODECONT = 0x1a,
     GS_SCISSOR_1 = 0x40, GS_FRAME_1 = 0x4c, GS_ZBUF_1 = 0x4e,
-    PRIM_CTXT_SHIFT = 9, GIF_AD = 0x0e, SETUP_WRITES = 6, LANES = 2 * (1 + SETUP_WRITES)
+    PRIM_CTXT_SHIFT = 9, GIF_AD = 0x0e, SETUP_WRITES = 6, LANES = 2 * (1 + SETUP_WRITES),
+    Z24_PSM = 1u << 24
 };
 #define ALPHA_MASK UINT32_C(0xff000000)
 _Static_assert(LANES * 8 == SPLIT_SETUP_PACKET_BYTES && HALF_PAGES == 56, "setup geometry");
@@ -42,7 +43,8 @@ static int valid_active(const LateHudView *view, const SplitSetupExpectation *e)
 }
 
 static int setup_words(const McdState *decision, const LateHudFrame *current, uint32_t requested_view,
-                       const LateHudView *active, const SplitSetupExpectation *e, uint64_t words[LANES])
+                       const LateHudView *active, const SplitSetupExpectation *e,
+                       uint64_t words[LANES], uint32_t depth_psm)
 {
     if (!decision || !current || !active || !e || e->ready != 1u ||
         requested_view >= 2u || e->view != requested_view ||
@@ -66,10 +68,10 @@ static int setup_words(const McdState *decision, const LateHudFrame *current, ui
     words[1] = GIF_AD;
     words[2] = 1;
     words[3] = GS_PRMODECONT;
-    /* CT32 FRAME and Z32 ZBUF both encode PSM as zero in their own fields. */
+    /* CT32 FRAME encodes PSM as zero. ZBUF uses the caller's opted-in wire format. */
     words[4] = e->color[e->view].page | ((uint64_t)PITCH_UNITS << 16) | ((uint64_t)e->frame_mask << 32);
     words[5] = GS_FRAME_1 + context;
-    words[6] = e->depth[e->view].page | ((uint64_t)(e->z == SPLIT_SETUP_MASKED) << 32);
+    words[6] = e->depth[e->view].page | depth_psm | ((uint64_t)(e->z == SPLIT_SETUP_MASKED) << 32);
     words[7] = GS_ZBUF_1 + context;
     words[8] = XY_X | ((uint64_t)XY_Y << 32);
     words[9] = GS_XYOFFSET_1 + context;
@@ -80,12 +82,13 @@ static int setup_words(const McdState *decision, const LateHudFrame *current, ui
     return 1;
 }
 
-int split_setup_packet_build(const McdState *decision, const LateHudFrame *current,
-                             uint32_t requested_view, const LateHudView *active,
-                             const SplitSetupExpectation *e, SplitSetupPacket *out)
+static int build(const McdState *decision, const LateHudFrame *current, uint32_t requested_view,
+                 const LateHudView *active, const SplitSetupExpectation *e, SplitSetupPacket *out,
+                 uint32_t depth_psm)
 {
     uint64_t words[LANES];
-    if (!out || ((uintptr_t)out & 15u) || !setup_words(decision, current, requested_view, active, e, words))
+    if (!out || ((uintptr_t)out & 15u) ||
+        !setup_words(decision, current, requested_view, active, e, words, depth_psm))
         return 0;
     for (unsigned i = 0; i < LANES; ++i)
         for (unsigned j = 0; j < 8; ++j)
@@ -93,16 +96,44 @@ int split_setup_packet_build(const McdState *decision, const LateHudFrame *curre
     return 1;
 }
 
-int split_setup_packet_check(const McdState *decision, const LateHudFrame *current,
-                             uint32_t requested_view, const LateHudView *active,
-                             const SplitSetupExpectation *e, const void *bytes, size_t length)
+static int check(const McdState *decision, const LateHudFrame *current, uint32_t requested_view,
+                 const LateHudView *active, const SplitSetupExpectation *e,
+                 const void *bytes, size_t length, uint32_t depth_psm)
 {
     uint64_t words[LANES];
     if (!bytes || ((uintptr_t)bytes & 15u) || length != SPLIT_SETUP_PACKET_BYTES ||
-        !setup_words(decision, current, requested_view, active, e, words)) return 0;
+        !setup_words(decision, current, requested_view, active, e, words, depth_psm)) return 0;
     const uint8_t *data = bytes;
     for (unsigned i = 0; i < LANES; ++i)
         for (unsigned j = 0; j < 8; ++j)
             if (data[8 * i + j] != (uint8_t)(words[i] >> (8 * j))) return 0;
     return 1;
+}
+
+int split_setup_packet_build(const McdState *decision, const LateHudFrame *current,
+                             uint32_t requested_view, const LateHudView *active,
+                             const SplitSetupExpectation *e, SplitSetupPacket *out)
+{
+    return build(decision, current, requested_view, active, e, out, 0);
+}
+
+int split_setup_packet_check(const McdState *decision, const LateHudFrame *current,
+                             uint32_t requested_view, const LateHudView *active,
+                             const SplitSetupExpectation *e, const void *bytes, size_t length)
+{
+    return check(decision, current, requested_view, active, e, bytes, length, 0);
+}
+
+int split_setup_packet_build_z24(const McdState *decision, const LateHudFrame *current,
+                                 uint32_t requested_view, const LateHudView *active,
+                                 const SplitSetupExpectation *e, SplitSetupPacket *out)
+{
+    return build(decision, current, requested_view, active, e, out, Z24_PSM);
+}
+
+int split_setup_packet_check_z24(const McdState *decision, const LateHudFrame *current,
+                                 uint32_t requested_view, const LateHudView *active,
+                                 const SplitSetupExpectation *e, const void *bytes, size_t length)
+{
+    return check(decision, current, requested_view, active, e, bytes, length, Z24_PSM);
 }

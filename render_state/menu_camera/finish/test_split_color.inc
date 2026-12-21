@@ -198,8 +198,61 @@ static MenuFinishCallbacks color_setup(ColorFixture *f)
     return calls;
 }
 
+static int color_match_draw(void *user, const LateHudFrame *frame, uint32_t camera_in,
+                            uint32_t view, LateHudView *out)
+{
+    ColorFixture *f = user;
+    assert(color_draw(user, frame, camera_in, view, out));
+    const uint32_t first = f->scene_pages[view];
+    unsigned char before[sizeof f->pass];
+    memcpy(before, &f->pass, sizeof before);
+    assert(split_color_matches_blend(&f->pass, frame, out, SPLIT_COLOR_Z32, first, first + 56));
+    assert(!split_color_matches_blend(&f->pass, frame, out, SPLIT_COLOR_Z24, first, first + 56));
+    assert(!split_color_matches_blend(&f->pass, frame, out, SPLIT_COLOR_Z32, first + (view != 0),
+                                     first + 56 + (view == 0))); /* Only inactive changes. */
+    assert(!split_color_matches_blend(&f->pass, frame, out, SPLIT_COLOR_Z32, first + 65536, first + 56));
+    LateHudFrame stale = *frame;
+    ++stale.identity_gen;
+    assert(!split_color_matches_blend(&f->pass, &stale, out, SPLIT_COLOR_Z32, first, first + 56));
+    stale = *frame;
+    stale.lifecycle_published = 0;
+    assert(!split_color_matches_blend(&f->pass, &stale, out, SPLIT_COLOR_Z32, first, first + 56));
+    LateHudView rebound = *out;
+    ++rebound.actor;
+    assert(!split_color_matches_blend(&f->pass, frame, &rebound, SPLIT_COLOR_Z32, first, first + 56));
+    rebound = *out;
+    rebound.dc += 16;
+    assert(!split_color_matches_blend(&f->pass, frame, &rebound, SPLIT_COLOR_Z32, first, first + 56));
+    assert(!memcmp(before, &f->pass, sizeof before));
+    return 1;
+}
+
+static int color_match_drain(void *user, const LateHudView *view)
+{
+    ColorFixture *f = user;
+    const unsigned first = f->scene_pages[view->view];
+    const LateHudFrame frame = {view->frame_id, view->identity_gen, 1};
+    assert(!split_color_matches_blend(&f->pass, &frame, view, SPLIT_COLOR_Z32, first, first + 56));
+    assert(color_drain(user, view));
+    LateHudView closed = *view;
+    closed.finish_window_open = 0;
+    assert(!split_color_matches_blend(&f->pass, &frame, &closed, SPLIT_COLOR_Z32, first, first + 56));
+    return 1;
+}
+
+static void split_color_match_cases(void)
+{
+    ColorFixture f = {0};
+    MenuFinishCallbacks calls = color_setup(&f);
+    calls.draw_view = color_match_draw;
+    calls.drain_view = color_match_drain;
+    assert(color_frame(&f, &calls, 1) == MENU_FINISH_OK && f.hud.exposed == 2);
+    TRACE(&f.hud.early.finish, SPLIT_EVENTS, LATE, SUBMIT);
+}
+
 static void split_color_cases(void)
 {
+    split_color_match_cases();
     for (enum ColorCase defect = COLOR_MIXED; defect <= COLOR_STALE; ++defect) {
         ColorFixture f = {.defect = defect};
         Fixture *base = &f.hud.early.finish;

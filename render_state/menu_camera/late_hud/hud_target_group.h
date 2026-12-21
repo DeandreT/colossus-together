@@ -13,7 +13,8 @@ typedef struct {
     HudTargetBinding binding;
     HudCt32Proof hud;
     /* Each base names a separately proven 56-page span. Color is CT32
-     * in adjacent view order, depth is Z32, both pitched at 512 pixels. */
+     * in adjacent view order; depth is Z32 for default entries. Both
+     * are pitched at 512 pixels. */
     uint16_t color_page[2], depth_page[2];
 } HudTargetProof;
 
@@ -64,5 +65,14 @@ int hud_target_group_take(HudTargetGroup *, const LateHudView *finished,
 int hud_target_group_take_checked(HudTargetGroup *, const LateHudView *finished,
                                   const HudTargetProof *, const HudSavedTargets *,
                                   const LateHudAttempt *);
+
+/* Same checked take. On a draw this entry attests both independently verified
+ * 56-page depth spans are Z24 and the selected context uses that format.
+ * Temporary Z24 depth writes are masked. Independently attest the selected
+ * context's canonical saved Z24 ZBUF; it is restored unchanged. A proven
+ * no-stream skip still needs no target or saved-state proof. */
+int hud_target_group_take_checked_z24(HudTargetGroup *, const LateHudView *finished,
+                                      const HudTargetProof *, const HudSavedTargets *,
+                                      const LateHudAttempt *);
 
 #endif
