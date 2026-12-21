@@ -68,3 +68,20 @@ and again after restoring. The component has no runtime wiring.
 member offsets are unchanged; `sizeof(McdEvidence)` grows from 184 to 200 bytes
 on the tested host and R5900 EABI. Recompile all callers and update any mirrored
 evidence layout before using this interface.
+
+## Optional local split setup
+
+Inside `draw_view`, after binding the current local DC and before the first
+scene draw, use `split_setup_packet_build` to prepare the canonical 112-byte
+packed A+D setup. Immediately before issuing it, refresh the independent
+expectation and use `split_setup_packet_check` on the exact immutable bytes
+and length. If either check refuses, fail the view without issuing setup or
+scene work.
+
+The builder describes disjoint 512×224 CT32/Z32 halves at pitch 512. The
+verified binding selects the context independently of the player. The caller
+supplies the exact mask and primitive policy, and still owns resource
+lifetime, ordering, cache visibility, and base-camera proof. This is a
+CPU-only builder and checker with no active caller. HUD and blend paths do
+not inherit the setup; each has its own context, origin and restoration
+obligations.

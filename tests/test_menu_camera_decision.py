@@ -12,6 +12,8 @@ from game.render_packets import split_display_copy
 from local_config import ee_tool
 
 SOURCE = Path(__file__).resolve().parents[1] / "render_state" / "menu_camera"
+SPLIT_SETUP = SOURCE / "finish" / "split_setup_packet.c"
+SPLIT_SETUP_TEST = SPLIT_SETUP.with_name("test_split_setup_packet.c")
 SPLIT_BANK = SOURCE / "finish" / "menu_split_bank.c"
 BANK_SOURCES = (SOURCE.parent / "bank.c", SPLIT_BANK)
 DECISION = SOURCE / "menu_camera_decision.c"
@@ -40,6 +42,10 @@ INCLUDES = ["-I", str(SOURCE), "-I", str(HANDOFF.parent), "-I", str(LATE_HUD.par
 )
 @pytest.mark.parametrize("sanitize", [False, True], ids=["optimized", "sanitized"])
 def test_menu_camera_host(tmp_path, sanitize, sources):
+    run_menu_camera_host(tmp_path, sanitize, sources)
+
+
+def run_menu_camera_host(tmp_path, sanitize, sources):
     compiler = shutil.which("cc")
     if not compiler:
         pytest.skip("host C compiler unavailable")
@@ -52,7 +58,9 @@ def test_menu_camera_host(tmp_path, sanitize, sources):
             flags += ["-fno-pie", "-no-pie"]
         env["ASAN_OPTIONS"] = "halt_on_error=1"
         env["UBSAN_OPTIONS"] = "halt_on_error=1:print_stacktrace=1"
-    if sys.platform == "linux" and (FINISH_TEST in sources or (HUD_TEST in sources and not sanitize)):
+    if sys.platform == "linux" and (
+        FINISH_TEST in sources or (not sanitize and sources[-1] in (HUD_TEST, SPLIT_SETUP_TEST))
+    ):
         flags += ["-fPIE", "-pie"]
 
     finish_geometry = (SHADOW_GEOMETRY,) if FINISH_TEST in sources else ()
@@ -69,6 +77,15 @@ def test_menu_camera_host(tmp_path, sanitize, sources):
     result.check_returncode()
     if FINISH_TEST in sources:
         check_copy_packet_oracle(executable, env)
+
+
+@pytest.mark.parametrize("sanitize", [False, True], ids=["optimized", "sanitized"])
+def test_split_setup_packet_host(tmp_path, sanitize):
+    run_menu_camera_host(
+        tmp_path, sanitize,
+        (DECISION, SHADOW_GEOMETRY, HANDOFF, COPY_LAYOUT, COPY_PACKET,
+         LATE_HUD, HUD_HELPER, FINISH, *BANK_SOURCES, SPLIT_SETUP, SPLIT_SETUP_TEST),
+    )
 
 
 def expected_copy_packet(width, height, source, destination):
@@ -146,6 +163,7 @@ def test_menu_camera_freestanding_ee(tmp_path):
     ):
         objects.append(compile_ee_object(compiler, source, tmp_path))
 
+    objects.insert(2, compile_ee_object(compiler, SPLIT_SETUP, tmp_path))
     bank_objects = {source: compile_ee_object(compiler, source, tmp_path) for source in BANK_SOURCES}
     combined = tmp_path / "menu_camera_finish.o"
     linker = subprocess.check_output([compiler, "-print-prog-name=ld"], text=True).strip()
