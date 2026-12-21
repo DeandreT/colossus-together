@@ -120,6 +120,17 @@ It skips `inis/secrets.ini` (ASCII case-insensitive) and refuses direct source
 references to that basename before reading it. Other extra INIs still follow
 the normal copy rules.
 
+Never copy account settings into a test profile. PCSX2 v2.8.2 can save
+window settings to `PCSX2.ini` even with `-nogui`, and can create
+`inis/playtime.dat` on exit. It replaces the INI via a sibling temporary
+file. To keep a generated seed pristine during disposable testing, use an
+initially byte-identical, writable private `inis` copy at the same private
+runtime path. Use replaceable files, not an individual read-only mount for
+`PCSX2.ini`, and keep all prepared absolute paths on private storage.
+Preserve all real or used saves. The helper preserves modified or extra
+files and refuses to overwrite the destination; regenerate into a fresh,
+empty destination.
+
 For this project's supported revision, select
 `--selected-serial SCUS-97472 --selected-crc C19A374E`. With both flags the
 helper uses `SCUS-97472_C19A374E.ini` if present, otherwise `C19A374E.ini`,
