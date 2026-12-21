@@ -68,3 +68,40 @@ their own contracts, including zero for a successful decision drain or restore.
 The synthetic tests link the decision, handoff and late HUD. This caller has
 no runtime wiring and does not establish a native finish, dirty restore,
 graphics completion, or retention guarantee.
+
+## Optional earlier display slot
+
+`menu_finish_frame_early_copy` is a separate entry, never selected by
+`menu_finish_frame`. Use it only if one scheduler actually controls both
+display slots. With N pending, supply a grant for that exact submission's
+completion and retained lease and for current pass N+1's frame, incarnation
+and publication. The grant names the exact destination, its incarnation and
+the reserved display window. The independent `verify` callback must confirm
+the same live binding and pre-established rights: unchanged N contents and
+source lease through the last read, exclusive destination use and safe
+scanout throughout the copy, and suppression of the other display slot for
+this submission in this pass. No writers may reuse N's pages in the interim,
+including work outside this caller. These checks describe external guarantees;
+the C records neither establish them nor create a display slot.
+
+The early callback receives the issued submission (including its split,
+fullscreen or fade-only route), its lease, and the exact verified destination.
+When using a split copy plan, the frozen destination must be that binding;
+the callback cannot substitute a different destination or copy route.
+An accepted copy is acknowledged before any current-frame build. Fresh
+frame/identity/publication comparisons bracket the copy. The current
+identity must be at least the latest scene identity and, before an early
+copy, at least the pending submission's identity (including fade-only).
+Current-frame prepare, dirty restore, per-view finishes and drains, late
+finish and submission retain their order. The early entry never calls the
+ordinary copy callbacks. The scheduler must suppress the duplicate outside
+this module as well, including when an attempted early pass fails.
+
+With no pending image, pass a non-null `MenuEarlyCopy` with a null grant.
+There is no copy or verification call; a supplied grant in this case is
+refused. The existing initial `NOT_READY` rule is the only retry opportunity.
+Once the frame begins, missing or failed proof does not defer or permit an
+ordinary fallback. Any failure after possible copy work holds the caller;
+unknown completion leaves the issued copy unresolved, and a completed copy
+remains acknowledged even if the later frame check or build fails. No late
+copy or new submission is issued to recover that pass.

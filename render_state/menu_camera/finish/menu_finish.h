@@ -67,6 +67,20 @@ typedef struct {
     MchSubmitResult (*submit)(void *user, const MchSubmission *, MchSubmission *actual);
 } MenuFinishCallbacks;
 
+typedef struct {
+    const MchEarlyCopyGrant *grant;
+    /* Independently check this exact grant, including the retained source,
+     * the reserved destination/window and suppression of the later slot.
+     * Read-only verification of rights already held by the scheduler; no
+     * copy, change of ownership, work staging or yield. Return 1 on success. */
+    int (*verify)(void *user, const MchEarlyCopyGrant *, MchEarlyCopyCheck *out);
+    /* Use only the issued source and the exact verified destination. Return
+     * 1 only after completed copy including last source read. Do not reenter
+     * or yield. The caller holds both bindings and the window throughout. */
+    uint32_t (*copy)(void *user, const MchSubmission *, const MchSourceLease *,
+                     const MchDisplayWindow *destination);
+} MenuEarlyCopy;
+
 typedef enum {
     MENU_FINISH_OK = 0,
     MENU_FINISH_REFUSED,
@@ -95,5 +109,15 @@ typedef enum {
 MenuFinishStatus menu_finish_frame(MenuFinishState *, uint64_t frame_id,
                                    uint32_t camera, uint32_t fade_skipped,
                                    const MenuFinishCallbacks *);
+
+/* Opt in only when the scheduler owns both display slots and can keep the
+ * earlier one safe and the later one suppressed for the exact N+1 pass.
+ * With a pending image, the grant and both callbacks are required to copy;
+ * without one, pass non-null early with a null grant (no copy callbacks).
+ * Same initial NOT_READY rule; no defer or ordinary fallback after entry. */
+MenuFinishStatus menu_finish_frame_early_copy(MenuFinishState *, uint64_t frame_id,
+                                             uint32_t camera, uint32_t fade_skipped,
+                                             const MenuFinishCallbacks *,
+                                             const MenuEarlyCopy *early);
 
 #endif

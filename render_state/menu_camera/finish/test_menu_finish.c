@@ -841,6 +841,349 @@ static void transitions(void)
     assert(memcmp(&observed_packet, &packet_before, sizeof packet_before) == 0);
 }
 
+enum { HALF_PAGES = 56, IMAGE_PAGES = 112, EARLY_VERIFY = DRAIN_REFUSED + 1 };
+
+typedef struct {
+    Fixture finish; /* first member: retain the ordinary fixture callbacks */
+    MenuFinishCallbacks calls;
+    MchEarlyCopyGrant grant;
+    MchEarlyCopyCheck display;
+    unsigned pages[IMAGE_PAGES], presented[IMAGE_PAGES], copies;
+    uint64_t live_lease;
+    int unknown_copy, replace_after_copy;
+} EarlyFixture;
+
+static int early_verify(void *user, const MchEarlyCopyGrant *grant, MchEarlyCopyCheck *out)
+{
+    EarlyFixture *e = user;
+    event(&e->finish, EARLY_VERIFY);
+    *out = e->display;
+    return grant->retained.lease_id == e->live_lease;
+}
+
+static uint32_t early_present(void *user, const MchSubmission *prior, const MchSourceLease *lease,
+                              const MchDisplayWindow *destination)
+{
+    EarlyFixture *e = user;
+    Fixture *f = &e->finish;
+    assert(!e->copies && f->state.handoff.phase == MCH_AWAIT_COPY);
+    assert(f->events[f->used - 1] == EARLY_VERIFY);
+    assert(lease->lease_id == e->live_lease && lease->submission_id == f->submitted.submission_id);
+    assert(prior->frame_id == f->submitted.frame_id && prior->identity_gen == f->submitted.identity_gen &&
+           prior->submission_id == f->submitted.submission_id && prior->build == f->submitted.build &&
+           prior->copy.mode == f->submitted.copy.mode &&
+           prior->copy.source_generation == f->submitted.copy.source_generation);
+    assert(destination->binding_id == e->display.destination.binding_id &&
+           destination->incarnation == e->display.destination.incarnation &&
+           destination->window_id == e->display.destination.window_id);
+    for (unsigned i = 0; i < IMAGE_PAGES; ++i) assert(e->pages[i] == 1);
+    memcpy(e->presented, e->pages, sizeof e->pages);
+    ++e->copies;
+    event(f, COPY);
+    if (e->replace_after_copy) ++f->evidence.identity_gen;
+    return e->unknown_copy ? 0 : 1;
+}
+
+static int reuse_upper(void *user, const LateHudView *view)
+{
+    EarlyFixture *e = user;
+    const int closed = drain_view(user, view);
+    if (closed == 1 && view->frame_id == 2 && view->view == 0)
+        for (unsigned i = 0; i < HALF_PAGES; ++i) e->pages[i] = 2;
+    return closed;
+}
+
+static int check_ordinary_retention(void *user, uint64_t frame, MchCopyProof *out)
+{
+    EarlyFixture *e = user;
+    assert(frame == 2);
+    for (unsigned i = 0; i < IMAGE_PAGES; ++i)
+        assert(e->pages[i] == (i < HALF_PAGES ? 2u : 1u));
+    (void)out; /* Mixed generations cannot attest a retained image. */
+    event(&e->finish, PROOF);
+    return 0;
+}
+
+static int early_late(void *user, const LateHudFrame *frame, MchBuildMode build)
+{
+    EarlyFixture *e = user;
+    Fixture *f = &e->finish;
+    if (!e->copies) return late(user, frame, build);
+    assert(f->state.handoff.phase == MCH_EMPTY && f->words[0x14c / 4] == UINT32_MAX);
+    f->late_build = build;
+    event(f, LATE);
+    return 1;
+}
+
+static int early_outer(void *user, const LateHudFrame *frame, MchBuildMode build)
+{
+    EarlyFixture *e = user;
+    Fixture *f = &e->finish;
+    if (!e->copies) return outer(user, frame, build);
+    assert(f->state.handoff.phase == MCH_EMPTY && f->events[f->used - 1] == LATE);
+    assert(frame->lifecycle_published == 1 && build != MCH_BUILD_SPLIT);
+    event(f, OUTER);
+    return f->fault != FAILED_OUTER;
+}
+
+static MchSubmitResult early_submit(void *user, const MchSubmission *attempt,
+                                     MchSubmission *actual)
+{
+    EarlyFixture *e = user;
+    Fixture *f = &e->finish;
+    if (!e->copies) return submit(user, attempt, actual);
+    assert(e->copies == 1 && f->state.handoff.phase == MCH_AWAIT_SUBMIT);
+    assert(f->events[f->used - 1] == (attempt->build == MCH_BUILD_SPLIT ? LATE : OUTER));
+    event(f, SUBMIT);
+    f->submitted = *actual = *attempt;
+    return MCH_SUBMITTED;
+}
+
+static void arm_early(EarlyFixture *e)
+{
+    Fixture *f = &e->finish;
+    e->live_lease = 700;
+    e->display = (MchEarlyCopyCheck){{4, 7, 22}, 1, 1, 1};
+    e->grant = (MchEarlyCopyGrant){f->submitted.frame_id + 1, f->evidence.identity_gen,
+                                  f->submitted.submission_id,
+                                  {f->submitted.submission_id, e->live_lease, f->submitted.copy},
+                                  e->display.destination, f->evidence.lifecycle_published};
+    for (unsigned i = 0; i < IMAGE_PAGES; ++i) e->pages[i] = 1;
+    e->calls.copy_proof = check_ordinary_retention;
+    e->calls.drain_view = reuse_upper;
+    e->calls.late_packets = early_late;
+    e->calls.finish_outer = early_outer;
+    e->calls.submit = early_submit;
+}
+
+static void seed_early(EarlyFixture *e, MchBuildMode prior)
+{
+    memset(e, 0, sizeof *e);
+    Fixture *f = &e->finish;
+    e->calls = setup(f);
+    f->evidence.pause_flags = prior == MCH_BUILD_FULLSCREEN;
+    f->verified_bank_mask = 3;
+    assert(run(f, &e->calls, 1, prior == MCH_BUILD_SKIPPED) == MENU_FINISH_OK);
+    assert(f->submitted.build == prior);
+    f->used = 0;
+    f->evidence.pause_flags = 0;
+    arm_early(e);
+}
+
+static MenuFinishStatus run_early(EarlyFixture *e, int grant_present, uint32_t fade)
+{
+    const MenuEarlyCopy early = {grant_present ? &e->grant : NULL, early_verify, early_present};
+    Fixture *f = &e->finish;
+    f->evidence.frame_id = 2;
+    return menu_finish_frame_early_copy(&f->state, 2, fade ? 0 : camera, fade, &e->calls, &early);
+}
+
+static void early_success(void)
+{
+    EarlyFixture e;
+    Fixture *f = &e.finish;
+    /* The old slot sees the new upper half and the retained lower half. */
+    seed_early(&e, MCH_BUILD_SPLIT);
+    assert(run(f, &e.calls, 2, 0) == MENU_FINISH_COPY_FAILED);
+    TRACE(f, SPLIT_EVENTS, LATE, PROOF);
+    assert(!e.copies && f->state.handoff.phase == MCH_PENDING_COPY);
+
+    const MchBuildMode prior[] = {MCH_BUILD_SPLIT, MCH_BUILD_FULLSCREEN, MCH_BUILD_SKIPPED};
+    for (size_t i = 0; i < sizeof prior / sizeof prior[0]; ++i) {
+        seed_early(&e, prior[i]);
+        e.grant.identity_gen = ++f->evidence.identity_gen;
+        assert(run_early(&e, 1, 0) == MENU_FINISH_OK);
+        TRACE(f, EARLY_VERIFY, COPY, SPLIT_EVENTS, LATE, SUBMIT);
+        for (unsigned j = 0; j < IMAGE_PAGES; ++j) {
+            assert(e.presented[j] == 1);
+            assert(e.pages[j] == (j < HALF_PAGES ? 2u : 1u));
+        }
+        assert(f->submitted.build == MCH_BUILD_SPLIT && f->submitted.frame_id == 2);
+        assert(run_early(&e, 1, 0) == MENU_FINISH_REFUSED);
+        refused_without_read(f, &e.calls, 2); /* late ordinary attempt in the same pass */
+        assert(e.copies == 1 && f->used == 0);
+    }
+
+    seed_early(&e, MCH_BUILD_SPLIT);
+    f->evidence.pause_flags = 1;
+    assert(run_early(&e, 1, 0) == MENU_FINISH_OK);
+    TRACE(f, EARLY_VERIFY, COPY, SHADOW_DRAIN, RESTORE, DRAW_FULL, LATE, OUTER, SUBMIT);
+    assert(f->submitted.build == MCH_BUILD_FULLSCREEN);
+
+    seed_early(&e, MCH_BUILD_SPLIT);
+    assert(run_early(&e, 1, 1) == MENU_FINISH_OK);
+    TRACE(f, EARLY_VERIFY, COPY, LATE, OUTER, SUBMIT);
+    assert(f->submitted.build == MCH_BUILD_SKIPPED);
+}
+
+static void early_bad_grants(void)
+{
+    enum {
+        ABSENT, WRONG_PASS, STALE_IDENTITY, WRONG_PUBLICATION, WRONG_COMPLETION, WRONG_PRIOR,
+        STALE_LEASE_ID, REUSED_SOURCE, WRONG_MODE, WRONG_TARGET, REPLACED_TARGET, CLOSED_WINDOW,
+        NOT_EXCLUSIVE, UNSAFE_SCANOUT, DUPLICATE_NOT_SUPPRESSED, BAD_CASES
+    };
+    EarlyFixture e;
+    Fixture *f = &e.finish;
+    for (int fault = ABSENT; fault < BAD_CASES; ++fault) {
+        seed_early(&e, MCH_BUILD_SPLIT);
+        switch (fault) {
+        case WRONG_PASS: ++e.grant.handoff_frame_id; break;
+        case STALE_IDENTITY: --e.grant.identity_gen; break;
+        case WRONG_PUBLICATION: e.grant.lifecycle_published = 0; break;
+        case WRONG_COMPLETION: ++e.grant.completed_submission_id; break;
+        case WRONG_PRIOR: ++e.grant.retained.submission_id; break;
+        case STALE_LEASE_ID: ++e.live_lease; break;
+        case REUSED_SOURCE: ++e.grant.retained.copy.source_generation; break;
+        case WRONG_MODE: e.grant.retained.copy.mode = MCD_MODE_FULLSCREEN; break;
+        case WRONG_TARGET: ++e.display.destination.binding_id; break;
+        case REPLACED_TARGET: ++e.display.destination.incarnation; break;
+        case CLOSED_WINDOW: ++e.display.destination.window_id; break;
+        case NOT_EXCLUSIVE: e.display.exclusive = 0; break;
+        case UNSAFE_SCANOUT: e.display.scanout_safe = 0; break;
+        case DUPLICATE_NOT_SUPPRESSED: e.display.later_copy_suppressed = 0; break;
+        }
+        assert(run_early(&e, fault != ABSENT, 0) == MENU_FINISH_COPY_FAILED);
+        if (fault >= WRONG_COMPLETION) TRACE(f, EARLY_VERIFY);
+        assert(f->used == 0 && e.copies == 0 && f->state.handoff.phase == MCH_PENDING_COPY);
+        assert(f->state.handoff.record.submission_id == 101);
+        refused_without_read(f, &e.calls, 2);
+        refused_without_read(f, &e.calls, 3);
+    }
+    seed_early(&e, MCH_BUILD_SPLIT);
+    e.grant.identity_gen = --f->evidence.identity_gen;
+    assert(run_early(&e, 1, 0) == MENU_FINISH_BUILD_FAILED && f->used == 0);
+    assert(!e.copies && f->state.handoff.phase == MCH_PENDING_COPY);
+}
+
+static void early_failure_and_retry(void)
+{
+    EarlyFixture e;
+    Fixture *f = &e.finish;
+    seed_early(&e, MCH_BUILD_SPLIT);
+    e.unknown_copy = 1;
+    assert(run_early(&e, 1, 0) == MENU_FINISH_COPY_FAILED);
+    TRACE(f, EARLY_VERIFY, COPY);
+    assert(f->state.handoff.phase == MCH_AWAIT_COPY && e.copies == 1);
+    assert(run_early(&e, 1, 0) == MENU_FINISH_REFUSED);
+    expect_next_held(f, &e.calls);
+
+    seed_early(&e, MCH_BUILD_SPLIT);
+    e.replace_after_copy = 1;
+    assert(run_early(&e, 1, 0) == MENU_FINISH_BUILD_FAILED);
+    TRACE(f, EARLY_VERIFY, COPY);
+    assert(f->state.handoff.phase == MCH_EMPTY && e.copies == 1);
+    assert(run_early(&e, 1, 0) == MENU_FINISH_REFUSED);
+    expect_next_held(f, &e.calls);
+
+    seed_early(&e, MCH_BUILD_SPLIT);
+    f->fault = FAILED_OUTER;
+    assert(run_early(&e, 1, 1) == MENU_FINISH_BUILD_FAILED);
+    TRACE(f, EARLY_VERIFY, COPY, LATE, OUTER);
+    assert(f->state.handoff.phase == MCH_EMPTY && e.copies == 1 && f->submitted.frame_id == 1);
+    expect_next_held(f, &e.calls);
+
+    seed_early(&e, MCH_BUILD_SPLIT);
+    e.calls.current = controlled_current;
+    current_fault = (CurrentReadFault){f->current_reads + 1u, MENU_CURRENT_UNAVAILABLE, NULL, &e.calls};
+    assert(run_early(&e, 1, 0) == MENU_FINISH_NOT_READY);
+    assert(f->state.decision.frame_id == 1 && f->state.handoff.phase == MCH_PENDING_COPY &&
+           f->used == 0 && e.copies == 0);
+    assert(run_early(&e, 1, 0) == MENU_FINISH_OK);
+    TRACE(f, EARLY_VERIFY, COPY, SPLIT_EVENTS, LATE, SUBMIT);
+
+    for (unsigned read = 2; read <= 3; ++read) {
+        seed_early(&e, MCH_BUILD_SPLIT);
+        e.calls.current = controlled_current;
+        current_fault = (CurrentReadFault){f->current_reads + read, MENU_CURRENT_UNAVAILABLE, NULL, NULL};
+        if (read == 2) {
+            assert(run_early(&e, 1, 0) == MENU_FINISH_COPY_FAILED);
+            TRACE(f, EARLY_VERIFY);
+            assert(f->state.handoff.phase == MCH_PENDING_COPY && e.copies == 0);
+        } else {
+            assert(run_early(&e, 1, 0) == MENU_FINISH_BUILD_FAILED);
+            TRACE(f, EARLY_VERIFY, COPY);
+            assert(f->state.handoff.phase == MCH_EMPTY && e.copies == 1);
+        }
+        assert(run_early(&e, 1, 0) == MENU_FINISH_REFUSED);
+    }
+
+    /* Syntactically valid but changed publication cannot authorize issue. */
+    seed_early(&e, MCH_BUILD_SPLIT);
+    const LateHudFrame withdrawn = {2, 21, 0};
+    e.calls.current = controlled_current;
+    current_fault = (CurrentReadFault){f->current_reads + 2u, 1, &withdrawn, NULL};
+    assert(run_early(&e, 1, 0) == MENU_FINISH_COPY_FAILED);
+    TRACE(f, EARLY_VERIFY);
+    assert(!e.copies && f->state.handoff.phase == MCH_PENDING_COPY);
+}
+
+static void early_without_pending(void)
+{
+    Fixture f;
+    const MenuFinishCallbacks calls = setup(&f);
+    const MchEarlyCopyGrant grant = {0};
+    const MenuEarlyCopy stale = {&grant, NULL, NULL};
+    const MenuEarlyCopy empty = {0};
+    f.evidence.frame_id = 1;
+    assert(menu_finish_frame_early_copy(&f.state, 1, camera, 0, &calls, &stale) == MENU_FINISH_REFUSED);
+    assert(!f.current_reads && f.state.decision.frame_id == 0);
+    assert(menu_finish_frame_early_copy(&f.state, 1, camera, 0, &calls, &empty) == MENU_FINISH_OK);
+    TRACE(&f, SPLIT_EVENTS, LATE, SUBMIT);
+}
+
+static void early_fade_identity_floor(void)
+{
+    for (uint64_t identity = 29; identity <= 31; ++identity) {
+        EarlyFixture e = {0};
+        Fixture *f = &e.finish;
+        e.calls = setup(f);
+        f->evidence.identity_gen = 21;
+        assert(run(f, &e.calls, 1, 0) == MENU_FINISH_OK);
+        TRACE(f, SPLIT_EVENTS, LATE, SUBMIT);
+        f->evidence.identity_gen = 30;
+        assert(run(f, &e.calls, 2, 1) == MENU_FINISH_OK);
+        TRACE(f, LATE, OUTER, PROOF, COPY, SUBMIT);
+        assert(f->state.decision.max_identity_gen == 21);
+        assert(f->state.handoff.phase == MCH_PENDING_COPY &&
+               f->submitted.build == MCH_BUILD_SKIPPED && f->submitted.identity_gen == 30);
+
+        f->evidence.identity_gen = identity;
+        arm_early(&e);
+        const MenuEarlyCopy early = {&e.grant, early_verify, early_present};
+        MchState isolated;
+        memcpy(&isolated, &f->state.handoff, sizeof isolated);
+        f->evidence.frame_id = 3;
+        const uint64_t sequence = f->evidence.evidence_seq;
+        const int stale = identity < 30;
+        assert(menu_finish_frame_early_copy(&f->state, 3, camera, 0, &e.calls, &early) ==
+               (stale ? MENU_FINISH_BUILD_FAILED : MENU_FINISH_OK));
+        if (stale) {
+            assert(f->used == 0 && e.copies == 0 && f->evidence.evidence_seq == sequence);
+            assert(memcmp(&isolated, &f->state.handoff, sizeof isolated) == 0);
+            assert(f->submitted.submission_id == 102 && f->submitted.identity_gen == 30);
+        } else {
+            TRACE(f, EARLY_VERIFY, COPY, SPLIT_EVENTS, LATE, SUBMIT);
+            assert(e.copies == 1 && f->submitted.frame_id == 3 && f->submitted.identity_gen == identity);
+        }
+
+        /* Exercise the lower-level entry separately, including its output. */
+        MchSubmission out;
+        unsigned char untouched[sizeof out];
+        memset(&out, 0xa5, sizeof out);
+        memcpy(untouched, &out, sizeof out);
+        assert(mch_begin_early_copy(&isolated, &e.grant, &e.display, &out) ==
+               (stale ? MCH_MISMATCH : MCH_OK));
+        if (stale) {
+            assert(memcmp(untouched, &out, sizeof out) == 0);
+            assert(memcmp(&isolated, &f->state.handoff, sizeof isolated) == 0);
+        } else {
+            assert(isolated.phase == MCH_AWAIT_COPY && out.frame_id == 2 &&
+                   out.identity_gen == 30 && out.build == MCH_BUILD_SKIPPED);
+        }
+    }
+}
+
 static void oracle_cases(void)
 {
     uint32_t width, height, p1, p2, dst;
@@ -902,6 +1245,11 @@ int main(int argc, char **argv)
         view_closure();
         refused_handoffs();
         transitions();
+        early_success();
+        early_bad_grants();
+        early_failure_and_retry();
+        early_without_pending();
+        early_fade_identity_floor();
     }
     if (munmap(storage, bytes) != 0) return 1;
     return 0;
@@ -918,6 +1266,11 @@ int main(int argc, char **argv)
     (void)view_closure;
     (void)refused_handoffs;
     (void)transitions;
+    (void)early_success;
+    (void)early_bad_grants;
+    (void)early_failure_and_retry;
+    (void)early_without_pending;
+    (void)early_fade_identity_floor;
     (void)oracle_cases;
     fputs("unsupported test host: requires 32-bit Linux or Linux with MAP_32BIT\n", stderr);
     return 77;

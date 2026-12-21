@@ -44,6 +44,33 @@ typedef struct {
     uint32_t ordinary_copy;           /* 1 at the verified ordinary copy call. */
 } MchCopyProof;
 
+/* Opaque binding of the exact destination (including its extent and format)
+ * and the specific display window. All three IDs must be nonzero. */
+typedef struct {
+    uint64_t binding_id;
+    uint64_t incarnation;
+    uint64_t window_id;
+} MchDisplayWindow;
+
+typedef struct {
+    uint64_t handoff_frame_id;
+    uint64_t identity_gen;            /* current N+1, not the retained frame's */
+    uint64_t completed_submission_id;
+    MchSourceLease retained;
+    MchDisplayWindow destination;
+    uint32_t lifecycle_published;
+} MchEarlyCopyGrant;
+
+/* Independent current attestation for this specific grant. The scheduler
+ * must keep the destination exclusive, the scanout window safe through
+ * copy, and the other display slot suppressed for this operation. */
+typedef struct {
+    MchDisplayWindow destination;
+    uint32_t exclusive;
+    uint32_t scanout_safe;
+    uint32_t later_copy_suppressed;
+} MchEarlyCopyCheck;
+
 typedef enum {
     MCH_EMPTY = 0,
     MCH_AWAIT_SUBMIT,
@@ -106,6 +133,14 @@ MchStatus mch_ack_submission(MchState *state, const MchSubmission *actual,
  * is untouched. The caller must keep the retention guarantee through copy. */
 MchStatus mch_begin_copy(MchState *state, const MchCopyProof *proof,
                          MchSubmission *out);
+
+/* Same source, completion, lease and one-copy rules as mch_begin_copy.
+ * Only for a verified pre-build display slot, with the grant tied to fresh
+ * N+1 identity/publication. Reject a grant older than the pending image's
+ * identity. The caller enforces freshness and all exclusion; comparing the
+ * grant and independent check cannot establish them. */
+MchStatus mch_begin_early_copy(MchState *state, const MchEarlyCopyGrant *grant,
+                              const MchEarlyCopyCheck *check, MchSubmission *out);
 
 /* Record confirmed completion of that issued copy, including its last source
  * read. Any other result leaves the issued copy blocked; never retry a copy

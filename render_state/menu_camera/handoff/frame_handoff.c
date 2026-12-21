@@ -90,21 +90,46 @@ MchStatus mch_ack_submission(MchState *state, const MchSubmission *actual,
     }
 }
 
+static MchStatus begin_copy(MchState *state, uint64_t frame, uint64_t completed,
+                             const MchSourceLease *retained, int slot_verified,
+                             MchSubmission *out)
+{
+    if (state->phase != MCH_PENDING_COPY) return MCH_BLOCKED;
+    if (!slot_verified || !completed || !retained->lease_id) return MCH_UNPROVEN;
+    if (frame != state->record.frame_id + 1u) return MCH_WRONG_FRAME;
+    if (completed != state->record.submission_id ||
+        !matches_source(&state->record, retained)) return MCH_MISMATCH;
+
+    *out = state->record;
+    state->issued_lease_id = retained->lease_id;
+    state->phase = MCH_AWAIT_COPY;
+    return MCH_OK;
+}
+
 MchStatus mch_begin_copy(MchState *state, const MchCopyProof *proof,
                          MchSubmission *out)
 {
     if (!state || !proof || !out) return MCH_BAD_ARGUMENT;
-    if (state->phase != MCH_PENDING_COPY) return MCH_BLOCKED;
-    if (proof->ordinary_copy != 1u || !proof->completed_submission_id ||
-        !proof->retained.lease_id) return MCH_UNPROVEN;
-    if (proof->handoff_frame_id != state->record.frame_id + 1u) return MCH_WRONG_FRAME;
-    if (proof->completed_submission_id != state->record.submission_id ||
-        !matches_source(&state->record, &proof->retained)) return MCH_MISMATCH;
+    return begin_copy(state, proof->handoff_frame_id, proof->completed_submission_id,
+                      &proof->retained, proof->ordinary_copy == 1u, out);
+}
 
-    *out = state->record;
-    state->issued_lease_id = proof->retained.lease_id;
-    state->phase = MCH_AWAIT_COPY;
-    return MCH_OK;
+MchStatus mch_begin_early_copy(MchState *state, const MchEarlyCopyGrant *grant,
+                              const MchEarlyCopyCheck *check, MchSubmission *out)
+{
+    if (!state || !grant || !check || !out) return MCH_BAD_ARGUMENT;
+    if (state->phase == MCH_PENDING_COPY && grant->identity_gen < state->record.identity_gen)
+        return MCH_MISMATCH;
+    const MchDisplayWindow *want = &grant->destination;
+    const MchDisplayWindow *live = &check->destination;
+    const int verified = grant->identity_gen != 0u && grant->lifecycle_published <= 1u &&
+                         check->exclusive == 1u && check->scanout_safe == 1u &&
+                         check->later_copy_suppressed == 1u && want->binding_id != 0u &&
+                         want->incarnation != 0u && want->window_id != 0u &&
+                         want->binding_id == live->binding_id &&
+                         want->incarnation == live->incarnation && want->window_id == live->window_id;
+    return begin_copy(state, grant->handoff_frame_id, grant->completed_submission_id,
+                      &grant->retained, verified, out);
 }
 
 MchStatus mch_ack_copy(MchState *state, uint64_t handoff_frame_id,
