@@ -59,6 +59,17 @@ static int valid_targets(const SplitBlendTargetProof *proof, SplitBlendSpan prio
 
 static uint8_t *quadword(uint8_t *p, uint64_t data, uint64_t address)
 {
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_assume_aligned) && __has_builtin(__builtin_memcpy) && \
+    defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    /* Both packet builders require 16-byte alignment; each write advances 16. */
+    uint8_t *aligned = __builtin_assume_aligned(p, 16);
+    __builtin_memcpy(aligned, &data, sizeof data);
+    __builtin_memcpy(aligned + 8, &address, sizeof address);
+    return p + 16;
+#endif
+#endif
     for (unsigned i = 0; i < 8; ++i) {
         p[i] = (uint8_t)(data >> (8 * i));
         p[i + 8] = (uint8_t)(address >> (8 * i));
