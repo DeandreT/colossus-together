@@ -2064,11 +2064,14 @@ def test_coop_joint_shortcuts_follow_effective_layers(
         ("SaveStateToSlot", "Keyboard/K & Keyboard/K"),
         ("SaveStateToSlot", "SDL-1/FaceSouth & SDL-001/FaceSouth"),
         ("SaveStateToSlot", "Keyboard/K & Keyboard/J & Keyboard/U"),
-        ("SaveStateToSlot", "Keyboard/K & SDL-1/+RightTrigger"),
+        ("SaveStateToSlot", "Keyboard/J & SDL-1/+RightTrigger"),
+        ("SaveStateToSlot", "Keyboard/K & SDL-2/+RightTrigger"),
+        ("SaveStateToSlot", "Keyboard/K & SDL-1/+RightTrigger & Keyboard/U"),
         ("SaveStateToSlot", "SDL-0/-LeftX & SDL-00/+LeftX"),
+        ("SaveStateToSlot", "Keyboard/K & SDL-1/FullRightTrigger"),
         ("SaveStateToSlot", "Keyboard/K & SDL-1/A"),
         ("SaveStateToSlot", "Keyboard/K & Keyboard/j"),
-        ("NextSaveStateSlot", "Keyboard/K & Keyboard/J"),
+        ("NextSaveStateSlot", "Keyboard/K & SDL-1/+RightTrigger"),
     ],
 )
 def test_coop_joint_shortcut_exclusions_keep_output(source, tmp_path, shortcut, chord):
@@ -2107,3 +2110,75 @@ def test_coop_joint_shortcuts_preserve_selected_game_syntax(
     with pytest.raises(ProfileError, match=error):
         prepare_profile(source, destination, **_COOP_OPTIONS)
     assert not destination.exists()
+
+
+@pytest.mark.parametrize(
+    ("chord", "pad1", "pad2", "locations"),
+    [
+        (
+            "SDL-01/+RightTrigger & SDL-00/+RightTrigger",
+            "R2 = SDL-0/+RightTrigger",
+            "R2 = SDL-1/+RightTrigger",
+            "SDL-0/+RightTrigger (pad1/r2) and SDL-1/+RightTrigger (pad2/r2)",
+        ),
+        (
+            "Keyboard/K & SDL-1/+RightTrigger",
+            "Cross = Keyboard/K",
+            "R2 = SDL-1/+RightTrigger",
+            "Keyboard/K (pad1/cross) and SDL-1/+RightTrigger (pad2/r2)",
+        ),
+        (
+            "SDL-001/-LeftX & Keyboard/K",
+            "Cross = Keyboard/K",
+            "LLeft = SDL-1/-LeftX",
+            "Keyboard/K (pad1/cross) and SDL-1/-LeftX (pad2/lleft)",
+        ),
+    ],
+)
+def test_coop_joint_axis_shortcuts_refuse_before_writing(
+    source, tmp_path, chord, pad1, pad2, locations
+):
+    ini = source / "inis/PCSX2.ini"
+    ini.write_text(
+        ini.read_text()
+        .replace("[Hotkeys]\n", f"[Hotkeys]\nResetVM = {chord}\n")
+        .replace("Cross = Keyboard/K", pad1)
+        + f"[Pad2]\nType = DualShock2\n{pad2}\n"
+    )
+    before = snapshot(source)
+    destination = tmp_path / "absent" / "private"
+    with pytest.raises(ProfileError) as error:
+        prepare_profile(source, destination, **_COOP_OPTIONS)
+    assert str(error.value) == (
+        f"Co-op shortcut chord overlap: {locations} complete Hotkeys/ResetVM in the main INI"
+    )
+    assert not destination.parent.exists()
+    assert snapshot(source) == before
+
+
+@pytest.mark.parametrize(
+    ("main_extra", "game"),
+    [
+        ("[InputSources]\nSDL = false\n", ""),
+        ("R2Scale = 0\n", ""),
+        ("", "[Hotkeys]\nLoadStateFromSlot =\n"),
+    ],
+)
+def test_coop_joint_axis_shortcut_disabled_or_shadowed(
+    source, tmp_path, main_extra, game
+):
+    ini = source / "inis/PCSX2.ini"
+    ini.write_text(
+        ini.read_text().replace(
+            "[Hotkeys]\n",
+            "[Hotkeys]\nLoadStateFromSlot = Keyboard/K & SDL-1/+RightTrigger\n",
+        )
+        + "[Pad2]\nType = DualShock2\nCross = Keyboard/J\nR2 = SDL-1/+RightTrigger\n"
+        + main_extra
+    )
+    if game:
+        (source / "gamesettings/SCUS-97472_C19A374E.ini").write_text(game)
+    destination = tmp_path / "private"
+    expected = prepare_profile(source, destination, dry_run=True, **_REVISION)
+    assert prepare_profile(source, destination, **_COOP_OPTIONS) == expected
+    assert prepare_profile(source, destination, **_REVISION) == expected

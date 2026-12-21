@@ -496,6 +496,10 @@ def _coop_input_key(part):
     return None
 
 
+def _coop_event_key(key):
+    return key.replace("/+", "/").replace("/-", "/")
+
+
 def _check_coop_shortcuts(pad1, pad2, hotkey_layers):
     inputs = pad1 | pad2
     for shortcut in _COOP_STATE_SHORTCUTS:
@@ -516,11 +520,12 @@ def _check_coop_shortcuts(pad1, pad2, hotkey_layers):
                 if len(parts) != 2:
                     continue
                 first, second = (_coop_input_key(part.strip(" \t")) for part in parts)
-                # Limit the chord check to distinct digital inputs. The maps
-                # are disjoint by this point.
-                if not first or not second or first == second:
-                    continue
-                if any("/+" in key or "/-" in key for key in (first, second)):
+                # Opposite signs share one physical axis and cannot arm both members.
+                if (
+                    not first
+                    or not second
+                    or _coop_event_key(first) == _coop_event_key(second)
+                ):
                     continue
                 if first in pad2:
                     first, second = second, first
@@ -595,7 +600,7 @@ def _check_coop_bindings(controls, layers, *, hotkey_layers):
                             f"Co-op bindings inconclusive: unsupported input {part!r} at {location}"
                         )
                     keys.append(key)
-                event_keys = {key.replace("/+", "/").replace("/-", "/") for key in keys}
+                event_keys = {_coop_event_key(key) for key in keys}
                 if len(event_keys) != len(keys):
                     raise ProfileError(
                         f"Co-op bindings inconclusive: repeated chord input at {location}"
