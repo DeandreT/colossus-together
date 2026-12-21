@@ -1218,6 +1218,14 @@ static void oracle_cases(void)
 }
 
 #include "test_scheduler_slots.inc"
+#include "test_view_history.inc"
+#include "test_pause_history.inc"
+#include "test_fixed_shot.inc"
+#include "test_copied_split.inc"
+
+#ifdef MENU_FINISH_HAS_CHECKED_HUD_SLOTS
+static void checked_history_cases(void);
+#endif
 
 #include "test_staged_intervals.inc"
 #include "test_hud_packet.inc"
@@ -1249,6 +1257,13 @@ int main(int argc, char **argv)
         oracle_cases();
     } else {
         scheduler_slots_cases();
+        view_history_cases();
+        pause_history_cases();
+        fixed_shot_cases();
+        copied_split_cases();
+#ifdef MENU_FINISH_HAS_CHECKED_HUD_SLOTS
+        checked_history_cases();
+#endif
         pending_copy_read_retry();
         pending_copy_read_failures();
         empty_copy_read_failures();
@@ -1280,6 +1295,13 @@ int main(int argc, char **argv)
 #else
     /* Keep the test translation unit buildable when there is no low mapping. */
     (void)scheduler_slots_cases;
+    (void)view_history_cases;
+    (void)pause_history_cases;
+    (void)fixed_shot_cases;
+    (void)copied_split_cases;
+#ifdef MENU_FINISH_HAS_CHECKED_HUD_SLOTS
+    (void)checked_history_cases;
+#endif
     (void)pending_copy_read_retry;
     (void)pending_copy_read_failures;
     (void)empty_copy_read_failures;
@@ -1310,3 +1332,7 @@ int main(int argc, char **argv)
     return 77;
 #endif
 }
+
+#ifdef MENU_FINISH_HAS_CHECKED_HUD_SLOTS
+#include "test_checked_history.inc"
+#endif

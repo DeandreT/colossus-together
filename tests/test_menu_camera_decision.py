@@ -36,6 +36,16 @@ FINISH = SOURCE / "finish" / "menu_finish.c"
 FINISH_INTERVALS = FINISH.with_name("finish_intervals.c")
 FINISH_TEST = FINISH.with_name("test_menu_finish.c")
 INCLUDES = ["-I", str(SOURCE), "-I", str(HANDOFF.parent), "-I", str(LATE_HUD.parent)]
+HISTORY_SOURCES = (
+    FINISH.with_name("view_history.c"),
+    FINISH.with_name("fullscreen_pair.c"),
+    FINISH.with_name("paused_history.c"),
+    FINISH.with_name("fixed_shot.c"),
+    FINISH.with_name("copied_split.c"),
+    FINISH.with_name("split_blend_packet.c"),
+    FINISH.with_name("blend_extra_restore.c"),
+    FINISH.with_name("split_blend_group.c"),
+)
 
 
 @pytest.mark.parametrize(
@@ -89,7 +99,7 @@ def run_menu_camera_host(tmp_path, sanitize, sources):
         else ()
     )
     executable = tmp_path / "test-menu-camera"
-    linked_sources = (*sources, *BANK_SOURCES) if FINISH_TEST in sources else sources
+    linked_sources = (*sources, *BANK_SOURCES, *HISTORY_SOURCES) if FINISH_TEST in sources else sources
     subprocess.run(
         [compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", *flags,
          *INCLUDES, *map(str, (*linked_sources, *finish_helpers)), "-o", str(executable)],
@@ -205,10 +215,12 @@ def test_menu_camera_freestanding_ee(tmp_path):
     obstruction = compile_ee_object(compiler, CAMERA_OBSTRUCTION, tmp_path)
     objects.insert(9, obstruction)
     bank_objects = {source: compile_ee_object(compiler, source, tmp_path) for source in BANK_SOURCES}
+    history_objects = [compile_ee_object(compiler, source, tmp_path) for source in HISTORY_SOURCES]
     combined = tmp_path / "menu_camera_finish.o"
     linker = subprocess.check_output([compiler, "-print-prog-name=ld"], text=True).strip()
     subprocess.run(
-        [linker, "-m", "elf32lr5900", "-r", *objects, *bank_objects.values(), "-o", str(combined)],
+        [linker, "-m", "elf32lr5900", "-r", *objects, *bank_objects.values(), *history_objects,
+         "-o", str(combined)],
         check=True,
     )
     nm = subprocess.check_output([compiler, "-print-prog-name=nm"], text=True).strip()
@@ -220,6 +232,14 @@ def test_menu_camera_freestanding_ee(tmp_path):
     assert sorted(line.split()[-1] for line in bank_imports.splitlines()) == [
         "rb_begin_frame", "rb_capture_p1", "rb_end_frame", "rb_restore_base", "rb_restore_p1",
     ], bank_imports
+    defined = subprocess.check_output([nm, "-g", "--defined-only", str(combined)], text=True)
+    symbols = {line.split()[-1] for line in defined.splitlines() if line.strip()}
+    assert ("menu_finish_slots_begin_checked_hud" in symbols) == (
+        "vh_slots_begin_checked_hud" in symbols
+    )
+    assert ("split_color_matches_blend" in symbols) == (
+        "split_blend_group_build_for_color" in symbols
+    )
     for obj in (objects[0], objects[1], str(combined)):
         undefined = subprocess.check_output([nm, "-u", obj], text=True)
         assert not undefined.strip(), undefined

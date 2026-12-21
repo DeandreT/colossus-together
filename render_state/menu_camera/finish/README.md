@@ -69,6 +69,227 @@ The synthetic tests link the decision, handoff and late HUD. This caller has
 no runtime wiring and does not establish a native finish, dirty restore,
 graphics completion, or retention guarantee.
 
+## Optional per-view CPU history
+
+Link `view_history.c` and use `vh_finish_frame` or the `vh_slots_*` wrappers
+for every managed pass. Keep one zero-initialized `ViewHistory` per finish
+owner and two separate sample slots per view, of the caller's own type.
+In the actual split draw, use `vh_begin_view` before the first history read
+with freshly verified actor and private-camera incarnations and continuity.
+`VH_NO_SAMPLE` means reseed. Neither a view index nor a reused address is
+identity evidence. After the last CPU writer and while the same view is
+still verified, write the result into the returned slot and call
+`vh_stage_view`. Readers must finish before their slot can be reused.
+
+With the staged API, keep those slots protected across scheduler returns.
+The independent UI, late and copy slots do not read or promote them. If
+using the split bank, close it before any UI access to its ranges under
+the bank's own fence and ownership contract. The history samples and
+metadata stay outside the bank's ranges. Call `vh_interrupt` for a cut,
+reset, or unverified continuity (including during UI); abandon a missed
+slot or failed pre-UI restore through `vh_slots_abandon`.
+
+Only a fresh exact split acknowledgment with both results staged and
+`still_bound` revalidating the actual bindings and continuity promotes
+the pair. Initial same-pass `NOT_READY` preserves the previous pair.
+Fullscreen, fade-only, incomplete staging and terminal failures discard
+it. Frame adjacency and unchanged bindings are required on the next use.
+This helper neither owns the sample payload nor establishes native
+continuity or pixel history.
+
+When the scheduler advertises `MENU_FINISH_HAS_CHECKED_HUD_SLOTS`, callers
+can opt into `vh_slots_begin_checked_hud` with two disjoint caller-owned
+attempt records. Use each record in its verified HUD drain; begin borrows
+the records only through those drains, and an initial `NOT_READY` leaves
+them untouched. Keep both packets private through the owned SUBMIT slot and
+retain storage through the last reader. A refused drain grants no fallback,
+continuation, or history promotion. Continue accepted passes with
+`vh_slots_next` under the same ownership and acknowledgment rules.
+
+### Optional copied split image
+
+Only a verified earlier copy can supply N's displayed image before N+1's
+split draws. In the real earlier-copy callback of `vh_slots_begin`, call
+`copied_split_capture` with the issued submission and lease, the frozen
+split surface, the verified window, and independent observations of the
+exact completed output. Start each scheduled pass with a fresh zeroed
+candidate and use it only if capture succeeds. On refusal, ignore the
+unchanged output; the copy and its acknowledgment are unaffected. Keep the
+owner, `ViewHistory`, and exact borrowed `MenuFinishSlots` alive through all
+uses. Discard the candidate before any of that storage ends or is reset,
+and never carry it into another pass. Do not reuse a content identity
+after writes, even at the same destination binding.
+
+In the actual `draw_view`, after `vh_begin_view` and before any read, pass
+that view's previous-slot result and fresh independent read evidence to
+`copied_split_view`. It checks the same owner's acknowledged earlier copy
+and active split view, CPU continuity, and live content and geometry.
+Supply the whole-image half-open bounds of **all** integer texels the
+consumer might read, including filter taps. The result describes the half
+at its whole-image pitch and gives the footprint in local coordinates.
+If the footprint is unknown or crosses the seam, omit the sample.
+
+The caller independently proves visibility, exact retained contents,
+exclusion from current draw targets and conflicting users, and safe
+lifetime through the actual last read, including queued work. It must
+also verify compatibility with the final displayed image, including any
+late overlays or HUD. Neither a display slot, source lease, copy
+acknowledgment nor CPU history confers these rights. This helper only
+returns numeric coordinates and never reads the image or acquires or
+releases storage.
+
+#### Optional fixed split-history blend packet
+
+The optional blend packet requires a consumer that owns this operation.
+Inside the actual `draw_view`, after `vh_begin_view` and before staging the
+view, the builder needs the exact previous-slot result and fresh
+`CsReadProof`. The clean builder checks the whole view's footprint through
+`copied_split_view`; a cached region cannot stand in for that check.
+
+Independently verify the LOCAL blend target for the same frame, view
+and DC. The original builders accept context 1; the `_for_context`
+builders accept verified context 1 or 2. Do not infer the blend target
+from the scene, HUD context or player. Supply both 56-page color spans
+(CT32 512×224, pitch 512) and both distinct 56-page masked Z32 spans. All four targets
+must be mutually disjoint, fit within GS memory, and avoid the entire
+112-page preceding image. Separately attest the exact 56-page backing
+of the active preceding half. Texture visibility includes the ordered
+cache operation after the exact copy; retain the backing through the
+last queued read. The binding, scene continuity, actual contents and
+overlay compatibility must remain verified.
+
+On success, the clean builder writes 29 little-endian GIF quadwords to
+`out` for normal submission, with no DMA tag. The current color target
+already contains the current view's pixels. The packet blends the preceding
+view 1:1 with fixed half RGB weight and preserves destination alpha. The common
+copy still has a 512×448 origin and 512 pitch. From it, the packet
+selects the active half once and binds two 512×128 windows at local
+source rows 0 and 96. Their nominal backing overlaps within that half.
+With local target XY, the two scissors split at row 128. Fixed UV with
+quarter-texel phase and nearest region clamp selects the matching
+source rows only. No texture padding is needed.
+
+The clean builder requires fresh positive classification of the exact
+final copied contents as overlay-free. The protected builder is only
+for the known local HP/grip HUD, including player ticks, with no other
+overlays. For either mode bind the classification to the live content
+ID and the current read's frame, identity, publication and view.
+Neither a HUD attempt, a previous CPU slot nor actor continuity
+classifies the prior final contents. Unknown or incompatible contents,
+or a classification for the other packet, skip blending.
+
+The protected builder writes 43 quadwords. It validates only its four
+sampled rectangles, each separately, and leaves local `[0,136) × [200,217)`
+untouched, including the margin around the bars and ticks. Those pixels
+remain exactly the current scene pixels; draw any new HUD afterward.
+The caller must independently establish compatibility of every sampled
+pixel in the final preceding image. Neither packet covers other HUD
+conventions or filtering modes.
+
+On refusal the packet is unchanged: skip the blend. The caller must
+own and order full setup, the packet and complete restoration, including
+texture state; HUD-only restoration does not cover the blend. Retain
+the source through the last queued read, keep packet storage and target
+rights through completion, and account for any issued work. If work or
+restoration becomes uncertain, hold at the
+caller and never resubmit. The encoder does not enable, submit, allocate,
+flush, restore or certify live GPU work.
+
+The optional `blend_extra_restore` encodes only the extra state for a
+positive, verified blend in its actual context. Supply a current effective
+CT32 TEX0 shadow with CLD=0. TEX0 is restored before TEX1 while blend
+MTBA=0 is still in force; effective PRIM is restored under AC=1, with
+the saved drawing-mode control (AC) last. The payload adds no tag or kicks.
+
+One exclusive owner must keep full setup, blend and restoration private
+until complete, at an empty primitive boundary with no intervening writes.
+Restore FRAME, ZBUF, XYOFFSET and SCISSOR separately, and verify source
+retention and visibility through the last read. Start later draws with a
+fresh nonempty tag and fresh position, UV or STQ, and vertex attributes.
+These numerical words do not establish hidden or live graphics state.
+
+#### Optional complete blend group
+
+`split_blend_group_build` is a separate option that packages the original
+clean or HUD-protected blend, the extra state restore, and FRAME, ZBUF,
+XYOFFSET, and SCISSOR restoration under one tag. Independently verify
+the live blend target, context, and effective saved state, along with
+copied-image visibility, compatibility, and rights through the last read.
+Do not infer these from the scene or HUD; unknown prior overlays skip
+the blend. Supply canonical legal CT32 wire words with FRAME FBW
+1–32. The default group uses Z32 (wire nibble 0). Use
+`split_blend_group_build_z24` only with fresh proof that both depth spans
+are Z24. Temporary ZBUF uses the selected page and masked depth writes;
+restore the exact current saved ZBUF for the touched context, with wire
+nibble 1 for Z24 and 0 for Z32.
+
+Use the full aligned group storage even with a smaller permitted
+capacity. Allow one serialized attempt per view at an empty primitive
+boundary, with no competing access. Keep it private until validated
+and retain it through the last reader. Use the exact positive length
+once, then supply a fresh nonempty tag and vertex fields for later draws.
+A refusal before issue skips only the optional effect; uncertain work
+holds the whole pass without retry. `vh_slots_next` retains the sole
+submission. These encoders issue nothing and prove no live or hidden state.
+
+When `MENU_FINISH_HAS_SPLIT_COLOR_BLEND_MATCH` is available,
+`split_blend_group_build_for_color` adds a check for the direct LOCAL
+split path. Call it after verified scene setup, before finish/HUD, with
+the current draw binding, both ordered color pages and the pass depth
+mode. Keep the blend's own target, context, saved-state and copied-image
+proofs. A pre-issue mismatch consumes the group with a zero tag and
+skips only the blend; a failed mandatory scene or HUD check still holds
+the pass. The association grants no additional rights.
+
+### Optional consecutive-pause pair
+
+Link `fullscreen_pair.c` and `paused_history.c` for the optional paused
+path. Keep one zeroed `PausedHistory` per serialized finish owner. On a
+`ViewHistory`-managed pass, use that owner's original slots and make
+`vh_slots_next` the **only** SUBMIT call:
+
+```c
+PausedSubmitCheck check;
+if (!paused_history_before_submit(&paused, &slots, frame_id, &check))
+    return MENU_FINISH_REFUSED;
+MenuFinishStatus result = vh_slots_next(&views, frame_id, MENU_SLOT_SUBMIT);
+paused_history_after_submit(&check, result);
+return result;
+```
+
+Pass the exact result before entering the next frame. The receipt keeps
+only a newly acknowledged published-pause scene; fixed views, fade-only,
+split, and unsuccessful submissions cannot seed it. `MORE` and initial
+`NOT_READY` do not advance either history. For a raw slots owner, wrap
+its actual `menu_finish_slots_next` SUBMIT in the same checks.
+
+Call `paused_history_late` once inside the actual `late_packets` callback.
+The verifier independently checks current pause, compatible continuous
+history (including camera identity and cuts), exact prior completion and
+retention through last use, current bindings, ownership and guaranteed
+closure. Display copy does not grant these rights. Without proof, continue
+valid late processing. After confirmed begin, work is attempted once and
+the scope closes once even on uncertain work. Return immediately on helper
+failure so the pass holds without outer finish or submission. Neither
+receipt nor local closure grants authority or attests completion.
+
+### Optional fixed-camera shot pair
+
+Link `fixed_shot.c` and keep one zeroed `FixedShotHistory` with the serialized
+finish owner. Call `fixed_shot_late` once inside the actual `late_packets`
+callback; return immediately on failure. Keep the original sole SUBMIT, and
+keep any pause checks around it. After a confirmed begin, uncertain work
+closes once and stops the pass before outer finish or submission.
+
+`verify_fixed` independently identifies an unbroken rendered fixed shot and
+attests separate rights to the current binding and the compatible, completed
+preceding submission through last use. A cut starts a new, never-reused shot
+ID even on the same camera. Missing continuity or read rights skips pairing;
+pause, cutout, menu, and fallback frames do not seed it. Early copy leaves
+the acknowledgment readable until the next reservation, but neither it nor
+camera equality grants effect-read rights. The helper supplies no effect
+backend or live authority.
+
 ## Optional scheduler slots
 
 `menu_finish_slots_begin` admits one pass and runs the scene or records an

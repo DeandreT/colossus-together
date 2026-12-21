@@ -144,7 +144,9 @@ MchStatus mch_begin_early_copy(MchState *state, const MchEarlyCopyGrant *grant,
 
 /* Record confirmed completion of that issued copy, including its last source
  * read. Any other result leaves the issued copy blocked; never retry a copy
- * on an unknown outcome. This acknowledges metadata only, not resource release. */
+ * on an unknown outcome. The record and acknowledgment IDs remain readable
+ * after copy, until the next reservation. They confer no retention, access
+ * or resource release rights. */
 MchStatus mch_ack_copy(MchState *state, uint64_t handoff_frame_id,
                        const MchSourceLease *retained, uint32_t copy_complete);
 
