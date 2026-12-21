@@ -97,6 +97,38 @@ it. Frame adjacency and unchanged bindings are required on the next use.
 This helper neither owns the sample payload nor establishes native
 continuity or pixel history.
 
+### Optional consecutive-pause pair
+
+Link `fullscreen_pair.c` and `paused_history.c` for the optional paused
+path. Keep one zeroed `PausedHistory` per serialized finish owner. On a
+`ViewHistory`-managed pass, use that owner's original slots and make
+`vh_slots_next` the **only** SUBMIT call:
+
+```c
+PausedSubmitCheck check;
+if (!paused_history_before_submit(&paused, &slots, frame_id, &check))
+    return MENU_FINISH_REFUSED;
+MenuFinishStatus result = vh_slots_next(&views, frame_id, MENU_SLOT_SUBMIT);
+paused_history_after_submit(&check, result);
+return result;
+```
+
+Pass the exact result before entering the next frame. The receipt keeps
+only a newly acknowledged published-pause scene; fixed views, fade-only,
+split, and unsuccessful submissions cannot seed it. `MORE` and initial
+`NOT_READY` do not advance either history. For a raw slots owner, wrap
+its actual `menu_finish_slots_next` SUBMIT in the same checks.
+
+Call `paused_history_late` once inside the actual `late_packets` callback.
+The verifier independently checks current pause, compatible continuous
+history (including camera identity and cuts), exact prior completion and
+retention through last use, current bindings, ownership and guaranteed
+closure. Display copy does not grant these rights. Without proof, continue
+valid late processing. After confirmed begin, work is attempted once and
+the scope closes once even on uncertain work. Return immediately on helper
+failure so the pass holds without outer finish or submission. Neither
+receipt nor local closure grants authority or attests completion.
+
 ## Optional scheduler slots
 
 `menu_finish_slots_begin` admits one pass and runs the scene or records an

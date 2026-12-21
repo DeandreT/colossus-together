@@ -1215,6 +1215,7 @@ static void oracle_cases(void)
 
 #include "test_scheduler_slots.inc"
 #include "test_view_history.inc"
+#include "test_pause_history.inc"
 
 int main(int argc, char **argv)
 {
@@ -1241,6 +1242,7 @@ int main(int argc, char **argv)
     } else {
         scheduler_slots_cases();
         view_history_cases();
+        pause_history_cases();
         pending_copy_read_retry();
         pending_copy_read_failures();
         empty_copy_read_failures();
@@ -1265,6 +1267,7 @@ int main(int argc, char **argv)
     /* Keep the test translation unit buildable when there is no low mapping. */
     (void)scheduler_slots_cases;
     (void)view_history_cases;
+    (void)pause_history_cases;
     (void)pending_copy_read_retry;
     (void)pending_copy_read_failures;
     (void)empty_copy_read_failures;

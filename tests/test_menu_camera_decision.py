@@ -25,7 +25,11 @@ HUD_TEST = LATE_HUD.with_name("test_late_hud.c")
 FINISH = SOURCE / "finish" / "menu_finish.c"
 FINISH_TEST = FINISH.with_name("test_menu_finish.c")
 INCLUDES = ["-I", str(SOURCE), "-I", str(HANDOFF.parent), "-I", str(LATE_HUD.parent)]
-VIEW_HISTORY = FINISH.with_name("view_history.c")
+HISTORY_SOURCES = (
+    FINISH.with_name("view_history.c"),
+    FINISH.with_name("fullscreen_pair.c"),
+    FINISH.with_name("paused_history.c"),
+)
 
 
 @pytest.mark.parametrize(
@@ -57,7 +61,7 @@ def test_menu_camera_host(tmp_path, sanitize, sources):
         flags += ["-fPIE", "-pie"]
 
     executable = tmp_path / "test-menu-camera"
-    linked_sources = (*sources, *BANK_SOURCES, VIEW_HISTORY) if FINISH_TEST in sources else sources
+    linked_sources = (*sources, *BANK_SOURCES, *HISTORY_SOURCES) if FINISH_TEST in sources else sources
     subprocess.run(
         [compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", *flags,
          *INCLUDES, *map(str, linked_sources), "-o", str(executable)],
@@ -147,11 +151,11 @@ def test_menu_camera_freestanding_ee(tmp_path):
         objects.append(compile_ee_object(compiler, source, tmp_path))
 
     bank_objects = {source: compile_ee_object(compiler, source, tmp_path) for source in BANK_SOURCES}
-    history_object = compile_ee_object(compiler, VIEW_HISTORY, tmp_path)
+    history_objects = [compile_ee_object(compiler, source, tmp_path) for source in HISTORY_SOURCES]
     combined = tmp_path / "menu_camera_finish.o"
     linker = subprocess.check_output([compiler, "-print-prog-name=ld"], text=True).strip()
     subprocess.run(
-        [linker, "-m", "elf32lr5900", "-r", *objects, *bank_objects.values(), history_object,
+        [linker, "-m", "elf32lr5900", "-r", *objects, *bank_objects.values(), *history_objects,
          "-o", str(combined)],
         check=True,
     )
