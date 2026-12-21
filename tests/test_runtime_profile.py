@@ -22,7 +22,7 @@ def source(tmp_path):
         "GameSettings = gamesettings\nSnapshots = snaps\n"
         "[Filenames]\nBIOS = test.bin\n[MemoryCards]\nSlot1_Filename = card.ps2\n"
         "[Hotkeys]\nTogglePause = Keyboard/Space\nSaveState = Keyboard/F1\n"
-        "[Pad1]\nCross = Keyboard/K\n[UI]\nPauseOnFocusLoss = true\n"
+        "[Pad1]\nCross = Keyboard/K\n[UI]\nSettingsVersion = 1\nPauseOnFocusLoss = true\n"
         "InhibitScreensaver = false\n[EmuCore]\nEnablePINE = false\nPINESlot = 28011\n"
         "[EmuCore/GS]\nRenderer = 12\n"
     )
@@ -310,6 +310,7 @@ def test_selected_game_copies_only_exact_named_input_profiles(
     assert not destination.exists()
     assert prepare_profile(source, destination, **options) == manifest
     assert prepare_profile(source, destination, **options) == manifest
+    assert load(destination / "PCSX2/inis/PCSX2.ini")["UI"]["SettingsVersion"] == "1"
     digest = hashlib.sha256(data).hexdigest()
     assert manifest["sources"][str(profiles / "Two Pads.ini")] == digest
     assert manifest["files"]["PCSX2/inputprofiles/Two Pads.ini"] == digest
@@ -504,4 +505,448 @@ def test_shared_ini_still_rejects_repeated_binding_keys(source, tmp_path):
     destination = tmp_path / "private"
     with pytest.raises(ProfileError, match="Invalid source INI"):
         prepare_profile(source, destination)
+    assert not destination.exists()
+
+
+def pause_bindings(data):
+    """Read all generated SimpleIni alternatives, including an explicit blank."""
+    entries = []
+    hotkeys = False
+    for line in data.decode("utf-8-sig").splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            hotkeys = line[1:-1].strip().lower() == "hotkeys"
+        elif hotkeys:
+            key, _, value = line.partition("=")
+            if key.strip().lower() == "togglepause":
+                entries.append(value.strip())
+    return entries
+
+
+@pytest.mark.parametrize(
+    ("old", "expected"),
+    [
+        (None, []),
+        ("", ["", "Keyboard/Pause"]),
+        ("Keyboard/Pause", ["Keyboard/Pause"]),
+        ("Keyboard/F8", ["Keyboard/F8", "Keyboard/Pause"]),
+        (
+            "Keyboard/Shift & Keyboard/Pause",
+            [
+                "Keyboard/Shift & Keyboard/Pause",
+                "Keyboard/Pause",
+            ],
+        ),
+    ],
+)
+def test_private_game_pause_preserves_inline_binding(source, tmp_path, old, expected):
+    name = "TEST-00001_AAAAAAAA.ini"
+    game = source / "gamesettings" / name
+    prefix = "[Pad]\nUseProfileHotkeyBindings = true\n[Pad1]\nCross = Keyboard/J\n"
+    original = prefix if old is None else prefix + f"[ hotkeys ]\ntogglePAUSE = {old}\n"
+    game.write_text(original)
+    destination = tmp_path / "private"
+    prepare_profile(source, destination, selected_serial="TEST-00001")
+    private = destination / "PCSX2"
+    data = (private / "gamesettings" / name).read_bytes()
+    assert pause_bindings(data) == expected
+    assert b"[Pad]\nUseProfileHotkeyBindings = true\n" in data
+    assert b"[Pad1]\nCross = Keyboard/J\n" in data
+    assert pause_bindings((private / "inis/PCSX2.ini").read_bytes()) == [
+        "Keyboard/Pause"
+    ]
+    assert game.read_text() == original
+
+
+@pytest.mark.parametrize(
+    ("flag", "active"),
+    [
+        (None, False),
+        ("false", False),
+        ("Off", False),
+        ("0", False),
+        ("disabled", False),
+        ('"true"', False),
+        ("true ; comment", False),
+        ("true", True),
+        ("YeS", True),
+        ("ON", True),
+        ("1", True),
+        ("Enabled", True),
+        ("en", True),
+        ("", True),
+    ],
+)
+def test_named_pause_selector_matches_pcsx2(source, tmp_path, flag, active):
+    select_input_profile(source, "Profile")
+    profiles = source / "inputprofiles"
+    profiles.mkdir()
+    selector = "" if flag is None else f"UseProfileHotkeyBindings = {flag}\r\n"
+    original = (
+        "\ufeff; preserved\r\n[ Pad ]\r\n"
+        + selector
+        + "[Hotkeys]\r\nTogglePause = Keyboard/F6\r\n"
+        + "TogglePause = Keyboard/F7\r\n[Pad1]\r\nCross = Keyboard/J"
+    ).encode()
+    path = profiles / "Profile.ini"
+    path.write_bytes(original)
+    destination = tmp_path / "private"
+    prepare_profile(source, destination, selected_serial="TEST-00001")
+    actual = (destination / "PCSX2/inputprofiles/Profile.ini").read_bytes()
+    expected = (
+        original.replace(
+            b"Keyboard/F7\r\n", b"Keyboard/F7\r\nTogglePause = Keyboard/Pause\r\n"
+        )
+        if active
+        else original
+    )
+    assert actual == expected
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    ("original", "expected"),
+    [
+        (
+            b"[Pad]\r\nUseProfileHotkeyBindings = true",
+            b"\r\n[Hotkeys]\r\nTogglePause = Keyboard/Pause\r\n",
+        ),
+        (
+            b"[Pad]\nUseProfileHotkeyBindings = yes\n[Hotkeys]\nTogglePause =\n",
+            b"TogglePause = Keyboard/Pause\n",
+        ),
+        (
+            b"[Pad]\nUseProfileHotkeyBindings = true\n[Hotkeys]\nTogglePause = Keyboard/Pause",
+            b"",
+        ),
+    ],
+)
+def test_named_pause_missing_empty_or_already_bound(
+    source, tmp_path, original, expected
+):
+    select_input_profile(source, "Profile")
+    profiles = source / "inputprofiles"
+    profiles.mkdir()
+    (profiles / "Profile.ini").write_bytes(original)
+    destination = tmp_path / "private"
+    prepare_profile(source, destination, selected_serial="TEST-00001")
+    assert (
+        destination / "PCSX2/inputprofiles/Profile.ini"
+    ).read_bytes() == original + expected
+
+
+@pytest.mark.parametrize(
+    ("game_hotkeys", "profile_hotkeys", "pad", "conflict"),
+    [
+        ("Mute = Keyboard/Pause\n", None, "", "hotkeys/mute"),
+        ("Mute = Keyboard/Shift & Keyboard/Pause\n", None, "", "hotkeys/mute"),
+        ("Mute = Keyboard/Pause\n", "", "", None),
+        ("Mute = Keyboard/F9\n", "Mute = Keyboard/Pause\n", "", "hotkeys/mute"),
+        ("Mute = Keyboard/F9\n", None, "", None),
+        ("Mute = \n", None, "[Pad1]\nCross = Keyboard/Pause\n", "pad1/cross"),
+        ("Mute = \n", "Mute = \n", "[Pad1]\nCross = Keyboard/Pause\n", None),
+        ("Mute = \n", None, "[USB1]\nType = hidkbd\n", "usb1/type"),
+        ("Mute = \n", None, "", None),
+    ],
+)
+def test_effective_pause_conflicts(
+    source, tmp_path, game_hotkeys, profile_hotkeys, pad, conflict
+):
+    ini = source / "inis/PCSX2.ini"
+    ini.write_text(
+        ini.read_text().replace("[Hotkeys]\n", "[Hotkeys]\nMute = Keyboard/Pause\n")
+    )
+    game = "[Hotkeys]\n" + game_hotkeys + pad
+    if profile_hotkeys is not None:
+        game += "[EmuCore]\nInputProfileName = Profile\n"
+        profiles = source / "inputprofiles"
+        profiles.mkdir()
+        (profiles / "Profile.ini").write_text(
+            "[Pad]\nUseProfileHotkeyBindings = true\n[Hotkeys]\n" + profile_hotkeys
+        )
+    (source / "gamesettings/TEST-00001_AAAAAAAA.ini").write_text(game)
+    before = snapshot(source)
+    destination = tmp_path / "private"
+    if conflict:
+        with pytest.raises(ProfileError, match=conflict):
+            prepare_profile(source, destination, selected_serial="TEST-00001")
+        assert not destination.exists()
+    else:
+        prepare_profile(source, destination, selected_serial="TEST-00001")
+    assert snapshot(source) == before
+
+
+def test_inactive_profile_hotkeys_do_not_hide_effective_profile_pad(source, tmp_path):
+    select_input_profile(source, "Profile")
+    profiles = source / "inputprofiles"
+    profiles.mkdir()
+    profile = profiles / "Profile.ini"
+    profile.write_text("[Hotkeys]\nMute = Keyboard/Pause\n[Pad1]\nCross = Keyboard/J\n")
+    destination = tmp_path / "private"
+    prepare_profile(source, destination, selected_serial="TEST-00001")
+    assert (
+        destination / "PCSX2/inputprofiles/Profile.ini"
+    ).read_bytes() == profile.read_bytes()
+    profile.write_text(profile.read_text().replace("Keyboard/J", "Keyboard/Pause"))
+    blocked = tmp_path / "blocked"
+    with pytest.raises(ProfileError, match="pad1/cross.*Profile.ini"):
+        prepare_profile(source, blocked, selected_serial="TEST-00001")
+    assert not blocked.exists()
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_game_pad_type_controls_registration_without_changing_pause_binding(
+    source, tmp_path, named
+):
+    assignment = "Cross = Keyboard/Pause\n"
+    ini = source / "inis/PCSX2.ini"
+    ini.write_text(
+        ini.read_text() + "[Pad2]\nType = DualShock2\n" + ("" if named else assignment)
+    )
+    header = ""
+    relative = "inis/PCSX2.ini"
+    if named:
+        relative = "inputprofiles/Selected.ini"
+        profile = source / relative
+        profile.parent.mkdir()
+        profile.write_text("[Pad2]\nType = DualShock2\n" + assignment)
+        header = "[EmuCore]\nInputProfileName = Selected\n"
+    game = source / "gamesettings/TEST-00001_AAAAAAAA.ini"
+    options = {"selected_serial": "TEST-00001"}
+
+    game.write_text(header + "[Pad2]\nType = None\n")
+    inactive = tmp_path / "inactive"
+    prepare_profile(source, inactive, **options)
+    assert assignment in (inactive / "PCSX2" / relative).read_text()
+    assert load(inactive / "PCSX2/gamesettings" / game.name)["Pad2"]["Type"] == "None"
+
+    if named:
+        profile.write_text("[Pad2]\nType = None\n" + assignment)
+    else:
+        ini.write_text(
+            ini.read_text().replace("[Pad2]\nType = DualShock2\n", "[Pad2]\n")
+        )
+    game.write_text(header)
+    # Named None shadows the active main type; absent Type otherwise defaults off.
+    prepare_profile(source, tmp_path / "lower-layer-inactive", **options)
+
+    game.write_text(header + "[Pad2]\nType = DualShock2\n")
+    active = tmp_path / "active"
+    with pytest.raises(ProfileError, match="pad2/cross"):
+        prepare_profile(source, active, **options)
+    assert not active.exists()
+
+
+@pytest.mark.parametrize("named", [False, True])
+@pytest.mark.parametrize("pad", [3, 5, 6, 8])
+def test_multitap_registration_uses_corresponding_port_and_bool_fallback(
+    source, tmp_path, named, pad
+):
+    port = 1 if pad <= 5 else 2
+    disabled = f"[Pad]\nMultitapPort{port} = Of\n"
+    assignment = f"[Pad{pad}]\nType = DualShock2\nCross = Keyboard/Pause\n"
+    ini = source / "inis/PCSX2.ini"
+    ini.write_text(ini.read_text() + f"[Pad]\nMultitapPort{3 - port} = true\n")
+    header = ""
+    relative = "inis/PCSX2.ini"
+    if named:
+        ini.write_text(ini.read_text() + f"MultitapPort{port} = true\n")
+        relative = "inputprofiles/Selected.ini"
+        profile = source / relative
+        profile.parent.mkdir()
+        profile.write_text(disabled + assignment)
+        header = "[EmuCore]\nInputProfileName = Selected\n"
+    else:
+        ini.write_text(ini.read_text() + f"MultitapPort{port} = Of\n" + assignment)
+    game = source / "gamesettings/TEST-00001_AAAAAAAA.ini"
+    options = {"selected_serial": "TEST-00001"}
+
+    # An invalid game Boolean falls through to the disabled port below it.
+    game.write_text(header + f"[Pad]\nMultitapPort{port} = invalid\n")
+    inactive = tmp_path / "inactive"
+    prepare_profile(source, inactive, **options)
+    assert assignment in (inactive / "PCSX2" / relative).read_text()
+
+    # An explicit empty game value is true in the pinned Boolean parser.
+    game.write_text(header + f"[Pad]\nMultitapPort{port} =\n")
+    active = tmp_path / "active"
+    with pytest.raises(ProfileError, match=rf"pad{pad}/cross"):
+        prepare_profile(source, active, **options)
+    assert not active.exists()
+
+    # A second invalid layer must not hide the valid enabled setting beneath it.
+    if named:
+        profile.write_text(disabled.replace("Of", "invalid") + assignment)
+        game.write_text(header + f"[Pad]\nMultitapPort{port} = invalid\n")
+        with pytest.raises(ProfileError, match=rf"pad{pad}/cross"):
+            prepare_profile(source, tmp_path / "active-via-main", **options)
+
+
+def test_named_map_leaves_shadowed_inline_pause_alternative_alone(source, tmp_path):
+    select_input_profile(source, "Profile")
+    game = source / "gamesettings/TEST-00001_AAAAAAAA.ini"
+    game.write_text(game.read_text() + "[Hotkeys]\nTogglePause = Keyboard/F8\n")
+    profiles = source / "inputprofiles"
+    profiles.mkdir()
+    (profiles / "Profile.ini").write_text("[Pad]\nUseProfileHotkeyBindings = true\n")
+    destination = tmp_path / "private"
+    prepare_profile(source, destination, selected_serial="TEST-00001")
+    private = destination / "PCSX2"
+    assert pause_bindings((private / "gamesettings" / game.name).read_bytes()) == [
+        "Keyboard/F8"
+    ]
+    assert pause_bindings((private / "inputprofiles/Profile.ini").read_bytes()) == [
+        "Keyboard/Pause"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("settings", "error"),
+    [
+        (
+            "useprofilehotkeybindings = false\n",
+            "Ambiguous Pad/UseProfileHotkeyBindings",
+        ),
+        (
+            "[Hotkeys]\nTogglePause = Keyboard/Pause\ntogglepause = Keyboard/Pause\n",
+            "Repeated standalone TogglePause",
+        ),
+    ],
+)
+def test_ambiguous_named_pause_is_rejected(source, tmp_path, settings, error):
+    select_input_profile(source, "Profile")
+    profiles = source / "inputprofiles"
+    profiles.mkdir()
+    (profiles / "Profile.ini").write_text(
+        "[Pad]\nUseProfileHotkeyBindings = true\n" + settings
+    )
+    destination = tmp_path / "private"
+    with pytest.raises(ProfileError, match=error):
+        prepare_profile(source, destination, selected_serial="TEST-00001")
+    assert not destination.exists()
+
+
+def test_shared_named_pause_dry_run_hashes_and_preserves_edited_destination(
+    source, tmp_path
+):
+    profiles = source / "inputprofiles"
+    profiles.mkdir()
+    path = profiles / "Shared.ini"
+    path.write_bytes(b"\xef\xbb\xbf[Pad]\r\nUseProfileHotkeyBindings = true\r\n")
+    for crc in ("AAAAAAAA", "BBBBBBBB"):
+        select_input_profile(source, "Shared", f"TEST-00001_{crc}.ini")
+    inline = "TEST-00001_CCCCCCCC.ini"
+    (source / "gamesettings" / inline).write_text(
+        "[Hotkeys]\nTogglePause = Keyboard/F8\n"
+    )
+    before = snapshot(source)
+    destination = tmp_path / "private"
+    options = {"selected_serial": "TEST-00001", "copy_source_settings": False}
+    manifest = prepare_profile(source, destination, dry_run=True, **options)
+    assert not destination.exists()
+    assert prepare_profile(source, destination, **options) == manifest
+    assert prepare_profile(source, destination, **options) == manifest
+    assert (
+        manifest["sources"][str(path)] == hashlib.sha256(path.read_bytes()).hexdigest()
+    )
+    for relative, digest in manifest["files"].items():
+        assert (
+            hashlib.sha256((destination / relative).read_bytes()).hexdigest() == digest
+        )
+    copied = destination / "PCSX2/inputprofiles/Shared.ini"
+    assert pause_bindings(copied.read_bytes()) == ["Keyboard/Pause"]
+    game = destination / "PCSX2/gamesettings" / inline
+    assert pause_bindings(game.read_bytes()) == ["Keyboard/F8", "Keyboard/Pause"]
+    edited = copied.read_bytes() + b"; edited in private\r\n"
+    copied.write_bytes(edited)
+    with pytest.raises(ProfileError, match="Private files changed"):
+        prepare_profile(source, destination, **options)
+    assert copied.read_bytes() == edited
+    assert snapshot(source) == before
+
+
+def test_main_pause_override_handles_case_variant_section(source, tmp_path):
+    ini = source / "inis/PCSX2.ini"
+    ini.write_text(ini.read_text().replace("[Hotkeys]", "[ hotkeys ]"))
+    destination = tmp_path / "private"
+    prepare_profile(source, destination)
+    data = (destination / "PCSX2/inis/PCSX2.ini").read_bytes()
+    assert pause_bindings(data) == ["Keyboard/Pause"]
+    assert b"SaveState = Keyboard/F1" in data
+
+
+def test_base_pause_conflict_is_not_hidden_by_unused_serial_only_file(source, tmp_path):
+    ini = source / "inis/PCSX2.ini"
+    ini.write_text(
+        ini.read_text().replace("[Hotkeys]\n", "[Hotkeys]\nMute = Keyboard/Pause\n")
+    )
+    (source / "gamesettings/TEST-00001.ini").write_text(
+        "[Hotkeys]\nMute = Keyboard/F9\n"
+    )
+    destination = tmp_path / "private"
+    with pytest.raises(ProfileError, match="hotkeys/mute"):
+        prepare_profile(source, destination, selected_serial="TEST-00001")
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize("filename", ["secrets.ini", "SeCrEtS.InI"])
+def test_secrets_marker_is_never_read_or_copied(
+    source, tmp_path, monkeypatch, filename
+):
+    marker = source / "inis" / filename
+    marker.write_bytes(b"Synthetic marker; not INI data.\n")
+    (source / "inis/Extra.ini").write_text("[Test]\nKeep = yes\n")
+
+    original_open = Path.open
+
+    def forbid_marker_open(path, *args, **kwargs):
+        assert path != marker, "Preparation must never open the excluded marker"
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", forbid_marker_open)
+    destination = tmp_path / "private"
+    preview = prepare_profile(source, destination, dry_run=True)
+    assert not destination.exists()
+    actual = prepare_profile(source, destination)
+    assert actual == preview
+    for manifest in (preview, actual):
+        assert str(marker) not in manifest["sources"]
+        assert all(
+            Path(name).name.lower() != "secrets.ini" for name in manifest["files"]
+        )
+    private_inis = destination / "PCSX2/inis"
+    assert sorted(path.name for path in private_inis.iterdir()) == [
+        "Extra.ini",
+        "PCSX2.ini",
+    ]
+    assert load(private_inis / "Extra.ini")["Test"]["Keep"] == "yes"
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_direct_account_ini_reference_is_never_opened(
+    source, tmp_path, monkeypatch, dry_run
+):
+    folder = source / "profile-fixtures"
+    folder.mkdir()
+    marker = folder / "SeCrEtS.ini"
+    marker.write_bytes(b"Synthetic marker; not INI data.\n")
+    ini = source / "inis/PCSX2.ini"
+    ini.write_text(
+        ini.read_text().replace(
+            "[Folders]\n", "[Folders]\nInputProfiles = profile-fixtures\n"
+        )
+    )
+    select_input_profile(source, marker.stem)
+    original_open = Path.open
+
+    def forbid_marker_open(path, *args, **kwargs):
+        assert path != marker, "Preparation must never open the excluded marker"
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", forbid_marker_open)
+    destination = tmp_path / "private"
+    with pytest.raises(ProfileError, match=r"Excluded account INI \(secrets\.ini\)"):
+        prepare_profile(
+            source, destination, selected_serial="TEST-00001", dry_run=dry_run
+        )
     assert not destination.exists()

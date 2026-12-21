@@ -116,6 +116,17 @@ PCSX2 appends `PCSX2` to `-datapath`; pass the private profile's parent director
 Use a separate PINE slot and socket location rather than sharing a running
 emulator's socket or memory cards. `profile.prepare_profile` copies inputs and
 rewrites paths; it never refreshes an existing modified profile over its saves.
+It skips `inis/secrets.ini` (ASCII case-insensitive) and refuses direct source
+references to that basename before reading it. Other extra INIs still follow
+the normal copy rules.
+For PCSX2 v2.8.2, it reserves standalone `Keyboard/Pause` for `TogglePause`
+for matching selected game configurations, or for the main INI if none applies.
+An enabled named profile owns the hotkey map; otherwise game bindings take
+precedence per key over the main INI. The helper adds one alternative to the
+private copy when needed, preserving existing alternatives. Conflicting
+hotkeys and registered pad bindings fail before writing; disconnected pads
+and disabled multitap slots are ignored. This check does not cover a later
+launch with a different CRC.
 
 For hardware-rendering tests without taking over the desktop, use an explicitly
 headless compositor and its own Xwayland display. An Xvfb display alone may not

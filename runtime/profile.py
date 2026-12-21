@@ -11,9 +11,10 @@ Sources must be stable while preparing. Symlinks are rejected, including parent
 components. Configured source folders outside source_root need explicit
 ``allowed_source_dirs`` approval; approval permits reads, never source writes.
 Only a selected serial's game settings and their named controller profiles are
-copied, even when copying shared settings is disabled. Named profiles keep
-alternate bindings verbatim. Shared and game INIs still reject repeated keys;
-inline SDL support is limited to single standard Pad1/Pad2 bindings.
+copied, even when copying shared settings is disabled. The private pause key is
+added to the effective hotkey map without replacing its other alternatives.
+Shared and game source INIs still reject repeated keys; inline SDL support is
+limited to single standard Pad1/Pad2 bindings.
 This is a profile preparer, not a mod installer or launcher.
 """
 
@@ -26,6 +27,7 @@ import os
 import re
 import shutil
 import tempfile
+from codecs import BOM_UTF8
 from pathlib import Path
 
 
@@ -112,6 +114,9 @@ _PROFILE_BINDING = re.compile(
     rf"|(?:[+-]|Full){_SDL_AXIS}|(?:[+-]|Full)(?:Joy)?Axis[0-9]+~?"
     r"|(?:Joy)?Button[0-9]+|Hat[0-9]+(?:North|East|South|West)|LargeMotor|SmallMotor|Haptic)"
 )
+_PAUSE_KEY = "Keyboard/Pause"
+_TOGGLE_PAUSE = ("hotkeys", "togglepause")
+_ACCOUNT_INI = "secrets.ini"
 
 
 def _game_input_profile(game):
@@ -192,6 +197,7 @@ def _validate_input_profile(data, filename):
         raise ProfileError(f"Invalid input profile characters: {filename}")
 
     section = ""
+    entries = {}
     for number, raw in enumerate(text.splitlines(), 1):
         location = f"{filename}:{number}"
         line = raw.strip()
@@ -214,6 +220,7 @@ def _validate_input_profile(data, filename):
             or value.startswith("<<<")
         ):
             raise ProfileError(f"Malformed input profile: {location}")
+        entries.setdefault((section, key), []).append(value)
         # PCSX2's profile editor also copies the default disconnected USB ports.
         if section in ("usb1", "usb2"):
             if (key, value) != ("type", "None"):
@@ -240,6 +247,135 @@ def _validate_input_profile(data, filename):
             or key.endswith(("path", "folder", "directory", "file", "filename"))
         ):
             raise ProfileError(f"Unsafe or invalid input profile value: {location}")
+    return entries
+
+
+def _pause_entries(config, filename):
+    """Index bindings in a normalized main or game INI before adding alternatives."""
+    entries = {}
+    for header in config.sections():
+        section = _ini_name(header.strip(" \t"))
+        if "]" in header or "\x00" in header:
+            raise ProfileError(
+                f"Ambiguous INI section for pause-key lookup: {filename}"
+            )
+        for key, value in config.items(header):
+            # ConfigParser continuation lines can be separate entries to SimpleIni.
+            if (
+                key.startswith("[")
+                or "\x00" in key
+                or any(char in value for char in "\n\r\x00")
+            ):
+                raise ProfileError(
+                    f"Ambiguous INI setting for pause-key lookup: {filename}: {header}/{key}"
+                )
+            entries.setdefault((section, _ini_name(key)), []).append(value)
+    return entries
+
+
+def _pcsx2_bool(value):
+    # INISettingsInterface calls StringUtil::FromChars<bool>, which compares
+    # using the input length and tests true first, even for an empty value.
+    value = _ini_name(value)
+    if any(word.startswith(value) for word in ("true", "yes", "on", "1", "enabled")):
+        return True
+    if any(word.startswith(value) for word in ("false", "no", "off", "0", "disabled")):
+        return False
+    return None
+
+
+def _uses_profile_hotkeys(entries, filename):
+    values = entries.get(("pad", "useprofilehotkeybindings"), [])
+    if len(values) > 1:
+        raise ProfileError(f"Ambiguous Pad/UseProfileHotkeyBindings in {filename}")
+    return bool(values) and _pcsx2_bool(values[0]) is True
+
+
+def _pad_registers_bindings(section, layers):
+    type_key = (section, "type")
+    pad = int(section[-1])
+    pad_type = next(
+        (layer[type_key][0] for layer in layers if type_key in layer),
+        "DualShock2" if pad == 1 else "None",
+    )
+    # Only skip known disconnections; don't infer capabilities of other types.
+    if pad_type in ("None", ""):
+        return False
+    if pad <= 2:
+        return True
+    tap_key = ("pad", "multitapport1" if pad <= 5 else "multitapport2")
+    for layer in layers:
+        if tap_key in layer:
+            enabled = _pcsx2_bool(layer[tap_key][0])
+            if enabled is not None:
+                return enabled
+    return False
+
+
+def _check_pause_binding(
+    hotkeys, controls, hotkey_file, control_file, context, *, pad_layers
+):
+    for port in ("usb1", "usb2"):
+        if controls.get((port, "type"), ["None"])[0] == "hidkbd":
+            raise ProfileError(
+                f"{_PAUSE_KEY} conflicts with {port}/type = hidkbd "
+                f"in {control_file} for {context}"
+            )
+
+    for entries, sections, filename in (
+        (hotkeys, r"hotkeys", hotkey_file),
+        (controls, r"pad[1-8]|usb[12]", control_file),
+    ):
+        for (section, key), values in entries.items():
+            if (section, key) == _TOGGLE_PAUSE or not re.fullmatch(sections, section):
+                continue
+            if any(
+                _PAUSE_KEY in (part.strip() for part in value.split("&"))
+                for value in values
+            ):
+                if section.startswith("pad") and not _pad_registers_bindings(
+                    section, pad_layers
+                ):
+                    continue
+                raise ProfileError(
+                    f"{_PAUSE_KEY} conflicts with {section}/{key} "
+                    f"in {filename} for {context}"
+                )
+
+    count = hotkeys.get(_TOGGLE_PAUSE, []).count(_PAUSE_KEY)
+    if count > 1:
+        raise ProfileError(f"Repeated standalone TogglePause in {hotkey_file}")
+    return count == 0
+
+
+def _add_pause_alternative(data):
+    """Insert one SimpleIni multikey without reserializing existing bindings."""
+    body = data.removeprefix(BOM_UTF8)
+    bom = data[: len(data) - len(body)]
+    lines = body.splitlines(keepends=True)
+    in_hotkeys = False
+    header_at = binding_at = None
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith(b"["):
+            in_hotkeys = stripped[1:-1].strip().lower() == b"hotkeys"
+            if in_hotkeys:
+                header_at = index
+        elif (
+            in_hotkeys and stripped.partition(b"=")[0].strip().lower() == b"togglepause"
+        ):
+            binding_at = index
+    after = binding_at if binding_at is not None else header_at
+    index = len(lines) if after is None else after + 1
+    previous = lines[index - 1] if index else b""
+    ending = re.search(rb"(\r\n|\r|\n)$", previous) or re.search(rb"\r\n|\r|\n", body)
+    newline = ending[0] if ending else b"\n"
+    insertion = b"" if not previous or previous.endswith((b"\r", b"\n")) else newline
+    if header_at is None:
+        insertion += b"[Hotkeys]" + newline
+    insertion += f"TogglePause = {_PAUSE_KEY}".encode("ascii") + newline
+    lines.insert(index, insertion)
+    return bom + b"".join(lines)
 
 
 def prepare_profile(
@@ -278,6 +414,10 @@ def prepare_profile(
     files, sources, folders, extra_directories = {}, {}, {}, set()
 
     def read(path):
+        if _ini_name(path.name) == _ACCOUNT_INI:
+            raise ProfileError(
+                "Excluded account INI (secrets.ini) cannot be a source file"
+            )
         path = _path(path)
         if not _inside(path, allowed) or not path.is_file():
             raise ProfileError(f"Missing or unapproved source file: {path}")
@@ -395,7 +535,16 @@ def prepare_profile(
     _set(config, "EmuCore", "EnablePINE", "true")
     _set(config, "EmuCore", "PINESlot", str(pine_slot))
     _set(config, "EmuCore/GS", "Renderer", str(renderer))
-    _set(config, "Hotkeys", "TogglePause", "Keyboard/Pause")
+    # The base override also replaces copies in case-variant section names.
+    for section in config.sections():
+        if _ini_name(section.strip(" \t")) == "hotkeys":
+            for key in list(config[section]):
+                if _ini_name(key) == "togglepause":
+                    config.remove_option(section, key)
+    _set(config, "Hotkeys", "TogglePause", _PAUSE_KEY)
+    if not copy_source_settings:
+        # A fresh private v2.8.2 INI must pass the startup version check.
+        _set(config, "UI", "SettingsVersion", "1")
     _set(config, "UI", "PauseOnFocusLoss", "false")
     _set(config, "UI", "InhibitScreensaver", "false")
     # Remove duplicate old values wherever a version stored these controls.
@@ -412,6 +561,9 @@ def prepare_profile(
     add(Path("inis") / "PCSX2.ini", _dump(config))
     if copy_source_settings:
         for entry in sorted((root / "inis").iterdir()):
+            # PCSX2's account settings are unnecessary for the private profile.
+            if _ini_name(entry.name) == _ACCOUNT_INI:
+                continue
             _path(entry)
             if (
                 entry.name != "PCSX2.ini"
@@ -440,25 +592,72 @@ def prepare_profile(
                         if key.casefold() in controls:
                             extra.set(section, key, controls[key.casefold()])
                 add(Path("inis") / entry.name, _dump(extra))
+    base_entries = _pause_entries(config, "PCSX2.ini")
+    selected_games = []
+    profiles = {}
     if selected_serial:
         game_dir = _path(folders.get("gamesettings", root / "gamesettings"))
-        profile_files = set()
+        input_dir = folders.get("inputprofiles", root / "inputprofiles")
         if game_dir.exists():
             for entry in sorted(game_dir.iterdir()):
-                if re.fullmatch(
-                    re.escape(selected_serial) + r"(?:_[0-9A-Fa-f]{8})?\.ini",
+                match = re.fullmatch(
+                    re.escape(selected_serial) + r"(?:_([0-9A-Fa-f]{8}))?\.ini",
                     entry.name,
-                ):
-                    game = _ini(read(entry))
-                    filename = _game_input_profile(game)
-                    if filename is not None:
-                        profile_files.add(filename)
-                    add(Path("gamesettings") / entry.name, _dump(game))
-        input_dir = folders.get("inputprofiles", root / "inputprofiles")
-        for filename in sorted(profile_files):
-            data = read(input_dir / filename)
-            _validate_input_profile(data, filename)
-            add(Path("inputprofiles") / filename, data)
+                )
+                if not match:
+                    continue
+                game = _ini(read(entry))
+                filename = _game_input_profile(game)
+                if filename is not None and filename not in profiles:
+                    data = read(input_dir / filename)
+                    profiles[filename] = data, _validate_input_profile(data, filename)
+
+                path = Path("gamesettings") / entry.name
+                crc = match[1]
+                # The Linux serial-and-CRC lookup uses nonzero uppercase CRCs.
+                if crc and crc == crc.upper() and int(crc, 16):
+                    selected_games.append((path, game, filename))
+                else:
+                    add(path, _dump(game))
+
+    if not selected_games:
+        _check_pause_binding(
+            base_entries,
+            base_entries,
+            "PCSX2.ini",
+            "PCSX2.ini",
+            "the base settings",
+            pad_layers=(base_entries,),
+        )
+    extend_profiles = set()
+    for path, game, filename in selected_games:
+        # GetStringList takes the first layer with entries, even a single "".
+        game_entries = _pause_entries(game, path.name)
+        layered = base_entries | game_entries
+        named = profiles[filename][1] if filename is not None else None
+        use_profile_hotkeys = named is not None and _uses_profile_hotkeys(
+            named, filename
+        )
+        layered_files = f"{path.name} or PCSX2.ini"
+        add_pause = _check_pause_binding(
+            named if use_profile_hotkeys else layered,
+            named if named is not None else layered,
+            filename if use_profile_hotkeys else layered_files,
+            filename if named is not None else layered_files,
+            path.name,
+            pad_layers=(game_entries, named or {}, base_entries),
+        )
+        data = _dump(game)
+        if add_pause:
+            if use_profile_hotkeys:
+                extend_profiles.add(filename)
+            else:
+                data = _add_pause_alternative(data)
+        add(path, data)
+    for filename, (data, _) in sorted(profiles.items()):
+        if filename in extend_profiles:
+            data = _add_pause_alternative(data)
+        add(Path("inputprofiles") / filename, data)
 
     directories = sorted(
         {
