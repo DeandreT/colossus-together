@@ -2470,6 +2470,8 @@ def test_coop_disjoint_stock_state_shortcuts_preserve_output(source, tmp_path):
         "SaveStateAndSelectNextSlot",
         "SelectNextSlotAndSaveState",
         "ResetVM",
+        "SwapMemCards",
+        "ShutdownVM",
         *(
             f"{name}{slot}"
             for name in ("LoadStateFromSlot", "SaveStateToSlot")
@@ -2494,6 +2496,73 @@ def test_coop_recognizes_registered_shortcuts_and_pad_chord_members(
         f"and Hotkeys/{shortcut} in the selected-game INI"
     )
     assert not destination.parent.exists()
+
+
+@pytest.mark.parametrize("shortcut", ["SwapMemCards", "ShutdownVM"])
+@pytest.mark.parametrize(
+    ("case", "layer", "binding", "affected"),
+    [
+        ("direct", "selected-game INI", "Keyboard/J", "pad2/cross"),
+        (
+            "named",
+            "named input profile",
+            "SDL-0/FaceSouth & SDL-1/FaceSouth",
+            "pad1/cross",
+        ),
+        ("main", "main INI", "Keyboard/K & Keyboard/H & Keyboard/J", "pad1/square"),
+        ("blank", None, "Keyboard/K", ""),
+    ],
+)
+def test_coop_effective_memory_card_and_shutdown_shortcuts(
+    source, tmp_path, shortcut, case, layer, binding, affected
+):
+    main_ini = source / "inis/PCSX2.ini"
+    game = source / "gamesettings/SCUS-97472_C19A374E.ini"
+    pad2 = "[Pad2]\nType = DualShock2\nCross = Keyboard/J\n"
+    hotkeys = f"[Hotkeys]\n{shortcut} = Keyboard/F10\n{shortcut} = {binding}\n"
+    if case == "named":
+        select_input_profile(source, "SyntheticPair", game.name)
+        target = source / "inputprofiles/SyntheticPair.ini"
+        target.parent.mkdir()
+        target.write_text(
+            "[Pad]\nUseProfileHotkeyBindings = true\n[InputSources]\nSDL = true\n"
+            "[Pad1]\nType = DualShock2\nCross = SDL-0/FaceSouth\n"
+            "[Pad2]\nType = DualShock2\nCross = SDL-1/FaceSouth\n" + hotkeys
+        )
+    elif case == "direct":
+        target = game
+        game.write_text(pad2 + hotkeys)
+    else:
+        target = main_ini
+        main_ini.write_text(
+            main_ini.read_text()
+            .replace("[Hotkeys]\n", hotkeys)
+            .replace(
+                "Cross = Keyboard/K\n", "Cross = Keyboard/K\nSquare = Keyboard/H\n"
+            )
+        )
+        game.write_text(
+            pad2 + (f"[Hotkeys]\n{shortcut} =\n" if case == "blank" else "")
+        )
+
+    before = snapshot(source)
+    destination = tmp_path / "absent" / "private"
+    expected = prepare_profile(source, destination, dry_run=True, **_REVISION)
+    if layer:
+        with pytest.raises(ProfileError, match="Co-op shortcut .*overlap") as error:
+            prepare_profile(source, destination, **_COOP_OPTIONS)
+        assert affected in str(error.value)
+        assert str(error.value).endswith(f"Hotkeys/{shortcut} in the {layer}")
+        assert not destination.parent.exists()
+    else:
+        assert prepare_profile(source, destination, **_COOP_OPTIONS) == expected
+        written = snapshot(destination)
+    assert prepare_profile(source, destination, **_REVISION) == expected
+    if not layer:
+        assert snapshot(destination) == written
+    output = destination / "PCSX2" / target.relative_to(source)
+    assert f"{shortcut} = {binding}\n" in output.read_text()
+    assert snapshot(source) == before
 
 
 @pytest.mark.parametrize(

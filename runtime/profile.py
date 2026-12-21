@@ -154,7 +154,7 @@ _COOP_ZERO = r"0(?:\.0+)?"
 _COOP_HALF = r"0\.50*"
 _COOP_ONE = r"1(?:\.0+)?"
 _COOP_MAX_CHORD_KEYS = 4  # PCSX2 v2.8.2 InputManager.cpp
-# PCSX2 v2.8.2 Hotkeys.cpp: save/load operations and VM reset only.
+# PCSX2 v2.8.2 Hotkeys.cpp: save/load, VM reset/shutdown, and card swap.
 _COOP_STATE_SHORTCUTS = (
     "LoadStateFromSlot",
     "LoadBackupStateFromSlot",
@@ -162,6 +162,8 @@ _COOP_STATE_SHORTCUTS = (
     "SaveStateAndSelectNextSlot",
     "SelectNextSlotAndSaveState",
     "ResetVM",
+    "SwapMemCards",
+    "ShutdownVM",
 ) + tuple(
     f"{action}{slot}"
     for action in ("LoadStateFromSlot", "SaveStateToSlot")
@@ -181,9 +183,7 @@ _INLINE_HOTKEYS = frozenset(key.lower() for key in _COOP_STATE_SHORTCUTS) | {
     "toggleslowmotion",
     "increasespeed",
     "decreasespeed",
-    "shutdownvm",
     "reloadpatches",
-    "swapmemcards",
     "inputrectogglemode",
     "previoussavestateslot",
     "nextsavestateslot",

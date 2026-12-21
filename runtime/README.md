@@ -168,7 +168,7 @@ appended only when needed. A single main binding is overridden as before.
 The reserved `Keyboard/Pause` check conservatively scans effective alternatives
 of other hotkeys and configured controls for that key, even in a chord PCSX2
 cannot register. Disabled pads and inactive multitap slots are ignored. This
-check is separate from the opt-in save, load, and reset checks and does not
+check is separate from the opt-in state and control shortcut checks and does not
 cover a later launch with a different CRC.
 
 Use `--check-coop-bindings` (Python: `check_coop_bindings=True`) with an explicit
@@ -202,12 +202,13 @@ supported configured inputs, not connected hardware, independent devices, or
 a playable layout. The check does not change the generated files or manifest.
 
 The opt-in check also rejects a pad input shared with any effective standalone
-save-state, load-state (including backup and fixed slots), or VM reset
-shortcut. For those same shortcuts it also rejects chords of two to four
-distinct controls when every member maps to a supported input and both pads
-contribute. This includes keyboard keys, named SDL buttons, signed SDL stick
-axes, and positive named SDL triggers. Opposite signs of the same SDL device
-axis cannot complete the chord together. When an inactive sign clears an
+save-state, load-state (including backup and fixed slots), VM reset,
+`SwapMemCards`, or `ShutdownVM` request shortcut. For the same shortcuts
+it rejects chords of two to four distinct controls when every member maps
+to a supported input and both pads contribute. This includes keyboard keys,
+named SDL buttons, signed SDL stick axes, and positive named SDL triggers.
+Opposite signs of the same SDL device axis cannot complete the chord together.
+When an inactive sign clears an
 ordinary direct action, that zero write does not add a shortcut member. The
 half-modifier `Pressure` check still counts both signs for shortcut conflicts.
 The diagnostic identifies one mapped pad action per chord input, the
