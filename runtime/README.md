@@ -162,10 +162,18 @@ axes, so a combination member can activate the action on its own.
 The check covers common exact Qt keyboard names (letters, digits, F1–F12,
 arrows, and common navigation/modifier keys), standard SDL buttons, signed
 stick axes, and the auto-mapper's `+LeftTrigger` and `+RightTrigger`. It treats
-leading zeroes in SDL device numbers as aliases and opposite stick signs as
-distinct. Negative trigger directions are unsupported. Blank, motor and
-disabled bindings do not count. `Pressure` and `Analog` (mode toggle) are
-checked for overlaps, but neither qualifies as the pad's direct action.
+leading zeroes in SDL device numbers as aliases and normally treats opposite
+stick signs as distinct. It rejects a cross-pad opposite-sign pair if the
+inactive sign can clear a direct action held by another enabled physical
+input mapped to that same action. Aliases, repeats and the two signs of one
+axis are one physical input for this check. Negative trigger directions are
+unsupported. Blank, motor and disabled bindings do not count, except
+`Pressure` with an effective `PressureModifier` of `0.50`: even with
+`PressureScale = 0`, its events can
+rescale held button pressure. The modifier resolves game → named profile →
+main, with a default of `1`. The check counts either sign of the same SDL
+stick axis for that `Pressure` binding. `Pressure` and `Analog` (mode toggle)
+never qualify as the pad's direct action.
 Nonblank macro triggers, unsupported source spellings or aliases, SDL hints
 with active SDL bindings, malformed combinations, and unmodeled scaling,
 deadzone or inversion settings are inconclusive. A pass means disjoint
@@ -178,9 +186,11 @@ shortcut. For those same shortcuts it also rejects chords of two to four
 distinct controls when every member maps to a supported input and both pads
 contribute. This includes keyboard keys, named SDL buttons, signed SDL stick
 axes, and positive named SDL triggers. Opposite signs of the same SDL device
-axis cannot complete the chord together. The diagnostic identifies one mapped
-pad action per chord input, the registered shortcut, and its effective settings
-layer.
+axis cannot complete the chord together. When an inactive sign clears an
+ordinary direct action, that zero write does not add a shortcut member. The
+half-modifier `Pressure` check still counts both signs for shortcut conflicts.
+The diagnostic identifies one mapped pad action per chord input, the
+registered shortcut, and its effective settings layer.
 Partial overlaps, single-pad chords, repeated controls, chords longer than four
 inputs, other shortcuts, and unsupported spellings are outside this additional
 check. The existing INI syntax is unchanged.

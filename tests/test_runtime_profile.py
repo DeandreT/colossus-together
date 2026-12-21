@@ -1643,7 +1643,7 @@ def test_coop_game_or_base_fallback_preserves_hashes_and_reopen(
     [
         ("SDL-01/FaceSouth", None),
         ("SDL-00/FaceSouth", "SDL-0/FaceSouth"),
-        ("SDL-00/+LeftX", None),
+        ("SDL-00/+LeftX", "SDL-0/+LeftX"),
         ("SDL-000/-LeftX", "SDL-0/-LeftX"),
     ],
 )
@@ -1669,6 +1669,77 @@ def test_coop_no_copy_uses_selected_game_and_compares_signed_sdl_inputs(
         assert overlap in str(exc.value)
     with pytest.raises(ProfileError, match="require DualShock2 on pad2"):
         prepare_profile(source, destination, **(options | {"selected_crc": "DEADBEEF"}))
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize(
+    ("victim", "source_axis", "bindings", "sdl", "driver"),
+    [
+        (2, "SDL-0/-LeftX", "Square = Keyboard/K\n", True, "Keyboard/K"),
+        (1, "SDL-0/+LeftX", "Square = Keyboard/K\n", True, "Keyboard/K"),
+        (2, "SDL-0/-LeftX", "Square = SDL-1/+LeftX\n", True, "SDL-1/+LeftX"),
+        (2, "SDL-0/-LeftX", "Square = Keyboard/K & Keyboard/U\n", True, "Keyboard/K"),
+        (
+            2,
+            "SDL-0/-LeftX",
+            "Triangle = SDL-0/+LeftX\nSquare = Keyboard/K\n",
+            True,
+            "Keyboard/K",
+        ),
+        (2, "SDL-0/-LeftX", "", True, None),
+        (2, "SDL-0/-LeftX", "Triangle = Keyboard/K\n", True, None),
+        (2, "SDL-0/-LeftX", "Square = SDL-00/+LeftX\nSquare = SDL-0/+LeftX\n", True, None),
+        (2, "SDL-0/-LeftX", "Square = Keyboard/K\nSquareScale = 0\n", True, None),
+        (2, "SDL-0/-LeftX", "Square = Keyboard/K\n", False, None),
+        (2, "SDL-0/-RightX", "Square = Keyboard/K\n", True, None),
+        (2, "SDL-1/-LeftX", "Square = Keyboard/K\n", True, None),
+    ],
+)
+def test_coop_opposite_sign_cancellation_is_per_action(
+    source, tmp_path, victim, source_axis, bindings, sdl, driver
+):
+    sender = 3 - victim
+    sign = "+" if victim == 2 else "-"
+    ini = source / "inis/PCSX2.ini"
+    maps = {
+        sender: f"Cross = Keyboard/L\nLLeft = {source_axis}\n",
+        victim: f"Cross = Keyboard/J\n{bindings}Square = SDL-0/{sign}LeftX\n",
+    }
+    ini.write_text(
+        ini.read_text().replace("Cross = Keyboard/K\n", maps[1])
+        + "[Pad2]\nType = DualShock2\n"
+        + maps[2]
+        + f"[InputSources]\nSDL = {str(sdl).lower()}\n"
+    )
+    destination = tmp_path / "absent" / "private"
+    before = snapshot(source)
+    if driver is None:
+        prepare_profile(source, destination, dry_run=True, **_COOP_OPTIONS)
+    else:
+        with pytest.raises(ProfileError) as exc:
+            prepare_profile(source, destination, **_COOP_OPTIONS)
+        assert str(exc.value) == (
+            f"Co-op binding overlap: {source_axis} (pad{sender}/lleft) sends zero via "
+            f"SDL-0/{sign}LeftX (pad{victim}/square), clearing that action while {driver} is held"
+        )
+    assert not destination.parent.exists()
+    assert snapshot(source) == before
+
+
+@pytest.mark.parametrize(
+    "shortcut",
+    ["SDL-0/-LeftX", "SDL-0/-LeftX & Keyboard/Control", "SDL-0/+LeftX & SDL-0/-LeftX"],
+)
+def test_coop_inactive_stick_sign_does_not_count_for_shortcuts(source, tmp_path, shortcut):
+    ini = source / "inis/PCSX2.ini"
+    ini.write_text(
+        ini.read_text()
+        .replace("[Hotkeys]\n", f"[Hotkeys]\nResetVM = {shortcut}\n")
+        .replace("Cross = Keyboard/K", "Cross = Keyboard/Control")
+        + "[Pad2]\nType = DualShock2\nSquare = Keyboard/K\nSquare = SDL-0/+LeftX\n"
+    )
+    destination = tmp_path / "private"
+    prepare_profile(source, destination, dry_run=True, **_COOP_OPTIONS)
     assert not destination.exists()
 
 
@@ -1876,10 +1947,19 @@ def test_coop_distinguishes_left_and_right_triggers_on_one_sdl_index(source, tmp
     )
 
 
-@pytest.mark.parametrize("action", ["Pressure", "Analog"])
-def test_coop_modifier_or_mode_toggle_alone_does_not_qualify(source, tmp_path, action):
+@pytest.mark.parametrize(
+    ("action", "extra"),
+    [
+        ("Pressure", ""),
+        ("Pressure", "PressureScale = 0\nPressureModifier = 0.50\n"),
+        ("Analog", ""),
+    ],
+)
+def test_coop_modifier_or_mode_toggle_alone_does_not_qualify(
+    source, tmp_path, action, extra
+):
     game = source / "gamesettings/SCUS-97472_C19A374E.ini"
-    settings = f"[Pad2]\nType = DualShock2\n{action} = Keyboard/J\n"
+    settings = f"[Pad2]\nType = DualShock2\n{action} = Keyboard/J\n{extra}"
     game.write_text(settings)
     destination = tmp_path / "absent" / "private"
     prepare_profile(source, destination, dry_run=True, **_REVISION)
@@ -1914,6 +1994,149 @@ def test_coop_counts_pressure_and_mode_toggle_for_overlap(
     ):
         assert fragment in str(exc.value)
     assert not destination.parent.exists()
+
+
+@pytest.mark.parametrize(
+    ("pad", "scale", "pressure", "r1", "overlap"),
+    [
+        (1, 0, "Keyboard/J", "Keyboard/J", "Keyboard/J"),
+        (2, 0, "Keyboard/U\nPressure = Keyboard/J", "Keyboard/J", "Keyboard/J"),
+        (1, 0, "SDL-00/-LeftX", "SDL-0/+LeftX", "SDL-0/+LeftX"),
+        (2, 0, "SDL-0/+LeftX", "SDL-00/-LeftX", "SDL-0/-LeftX"),
+        (1, 1, "SDL-0/-LeftX", "SDL-0/+LeftX", "SDL-0/+LeftX"),
+        (1, 0, "SDL-0/-LeftX", "SDL-0/+RightX", None),
+        (1, 0, "", "Keyboard/J", None),
+    ],
+)
+def test_coop_zero_pressure_events_check_shared_inputs(
+    source, tmp_path, pad, scale, pressure, r1, overlap
+):
+    game = source / "gamesettings/SCUS-97472_C19A374E.ini"
+    game.write_text(
+        f"[Pad{pad}]\nType = DualShock2\nSquare = SDL-0/+LeftTrigger\n"
+        f"Pressure = {pressure}\nPressureScale = {scale}\nPressureModifier = 0.50\n"
+        f"[Pad{3 - pad}]\nType = DualShock2\nCross = Keyboard/L\nR1 = {r1}\n"
+    )
+    destination = tmp_path / "absent" / "private"
+    before = snapshot(source)
+    if overlap is None:
+        prepare_profile(source, destination, dry_run=True, **_COOP_OPTIONS)
+    else:
+        with pytest.raises(ProfileError, match="Co-op binding overlap") as exc:
+            prepare_profile(source, destination, **_COOP_OPTIONS)
+        for fragment in (overlap, f"pad{pad}/pressure", f"pad{3 - pad}/r1"):
+            assert fragment in str(exc.value)
+    assert not destination.parent.exists()
+    assert snapshot(source) == before
+
+
+@pytest.mark.parametrize(
+    ("scale", "pressure", "error"),
+    [
+        (0, "Keyboard/U", None),
+        (0, "Keyboard/J", r"overlap: Keyboard/J.*pad1/pressure.*pad2/r1"),
+        (1, "Keyboard/U", r"unsupported pad1/pressuredeadzone"),
+    ],
+)
+def test_coop_pressure_deadzone_only_matters_with_active_scale(
+    source, tmp_path, scale, pressure, error
+):
+    game = source / "gamesettings/SCUS-97472_C19A374E.ini"
+    game.write_text(
+        f"[Pad1]\nPressure = {pressure}\nPressureScale = {scale}\n"
+        "PressureModifier = 0.50\nPressureDeadzone = 0.25\n"
+        "[Pad2]\nType = DualShock2\nR1 = Keyboard/J\n"
+    )
+    destination = tmp_path / "absent" / "private"
+    before = snapshot(source)
+    if error is None:
+        prepare_profile(source, destination, dry_run=True, **_COOP_OPTIONS)
+    else:
+        with pytest.raises(ProfileError, match=error):
+            prepare_profile(source, destination, **_COOP_OPTIONS)
+    assert not destination.parent.exists()
+    assert snapshot(source) == before
+
+
+@pytest.mark.parametrize(
+    ("game_modifier", "named_modifier", "main_modifier", "overlap"),
+    [
+        ("0.500", "1", "1", True),
+        ("1.0", "0.50", "0.50", False),
+        (None, "1", "0.50", False),
+        (None, "0.50", "1", True),
+        (None, None, "0.50", True),
+        (None, None, None, False),
+    ],
+)
+def test_coop_zero_scale_pressure_uses_effective_named_settings(
+    source, tmp_path, game_modifier, named_modifier, main_modifier, overlap
+):
+    def modifier(value):
+        return "" if value is None else f"PressureModifier = {value}\n"
+
+    ini = source / "inis/PCSX2.ini"
+    ini.write_text(
+        ini.read_text().replace("[Pad1]\n", "[Pad1]\n" + modifier(main_modifier))
+    )
+    game = source / "gamesettings/SCUS-97472_C19A374E.ini"
+    game.write_text(
+        "[EmuCore]\nInputProfileName = Tiny\n[Pad1]\nPressureScale = 1\n"
+        + modifier(game_modifier)
+    )
+    named = source / "inputprofiles/Tiny.ini"
+    named.parent.mkdir()
+    named.write_text(
+        "[Pad1]\nSquare = SDL-0/+LeftTrigger\nPressure = Keyboard/J\nPressureScale = 0.0\n"
+        + modifier(named_modifier)
+        + "[Pad2]\nType = DualShock2\nR1 = Keyboard/J\n"
+    )
+    destination = tmp_path / "absent" / "private"
+    before = snapshot(source)
+    if overlap:
+        with pytest.raises(
+            ProfileError, match=r"overlap: Keyboard/J.*pad1/pressure.*pad2/r1"
+        ):
+            prepare_profile(source, destination, **_COOP_OPTIONS)
+    else:
+        prepare_profile(source, destination, dry_run=True, **_COOP_OPTIONS)
+    assert not destination.parent.exists()
+    assert snapshot(source) == before
+
+
+@pytest.mark.parametrize(
+    ("sdl", "action", "shortcut", "overlap"),
+    [
+        ("true", "Pressure", "SDL-0/+LeftX", "shortcut overlap"),
+        ("true", "Pressure", "SDL-0/+LeftX & Keyboard/J", "shortcut chord overlap"),
+        ("false", "Pressure", "SDL-0/+LeftX", None),
+        ("true", "R1", "SDL-0/-LeftX", None),
+    ],
+)
+def test_coop_zero_scale_pressure_keeps_shortcut_and_source_checks(
+    source, tmp_path, sdl, action, shortcut, overlap
+):
+    ini = source / "inis/PCSX2.ini"
+    ini.write_text(
+        ini.read_text()
+        .replace("[Hotkeys]\n", f"[Hotkeys]\nResetVM = {shortcut}\n")
+        .replace(
+            "[Pad1]\n",
+            f"[Pad1]\n{action} = SDL-0/-LeftX\n{action}Scale = 0\nPressureModifier = 0.50\n",
+        )
+        + f"[Pad2]\nType = DualShock2\nR1 = Keyboard/J\n[InputSources]\nSDL = {sdl}\n"
+    )
+    destination = tmp_path / "absent" / "private"
+    before = snapshot(source)
+    if overlap is None:
+        prepare_profile(source, destination, dry_run=True, **_COOP_OPTIONS)
+    else:
+        with pytest.raises(
+            ProfileError, match=rf"{overlap}: .*pad1/pressure.*Hotkeys/ResetVM"
+        ):
+            prepare_profile(source, destination, **_COOP_OPTIONS)
+    assert not destination.parent.exists()
+    assert snapshot(source) == before
 
 
 def test_coop_disjoint_stock_state_shortcuts_preserve_output(source, tmp_path):

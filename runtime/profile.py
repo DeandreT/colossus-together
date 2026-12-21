@@ -139,10 +139,12 @@ _COOP_KEYBOARD = re.compile(
     r"Keyboard/(?:[A-Z0-9]|F(?:[1-9]|1[0-2])|Left|Right|Up|Down|Home|End|PageUp"
     r"|PageDown|Space|Tab|Backspace|Return|Enter|Escape|Shift|Control|Alt|Insert|Delete|Pause)"
 )
+_COOP_STICK_AXIS = r"[+-](?:Left|Right)[XY]"
 _COOP_SDL = re.compile(
-    rf"SDL-([0-9]+)/({_SDL_BUTTONS}|[+-](?:Left|Right)[XY]|\+(?:Left|Right)Trigger)"
+    rf"SDL-([0-9]+)/({_SDL_BUTTONS}|{_COOP_STICK_AXIS}|\+(?:Left|Right)Trigger)"
 )
 _COOP_ZERO = r"0(?:\.0+)?"
+_COOP_HALF = r"0\.50*"
 _COOP_ONE = r"1(?:\.0+)?"
 _COOP_MAX_CHORD_KEYS = 4  # PCSX2 v2.8.2 InputManager.cpp
 # PCSX2 v2.8.2 Hotkeys.cpp: save/load operations and VM reset only.
@@ -546,6 +548,14 @@ def _coop_event_key(key):
     return key.replace("/+", "/").replace("/-", "/")
 
 
+def _coop_opposite_stick_key(key):
+    device, control = key.split("/", 1)
+    if re.fullmatch(_COOP_STICK_AXIS, control):
+        sign = "-" if control[0] == "+" else "+"
+        return f"{device}/{sign}{control[1:]}"
+    return None
+
+
 def _check_coop_shortcuts(pad1, pad2, hotkey_layers):
     inputs = pad1 | pad2
     for shortcut in _COOP_STATE_SHORTCUTS:
@@ -585,6 +595,7 @@ def _check_coop_shortcuts(pad1, pad2, hotkey_layers):
 def _check_coop_bindings(controls, layers, *, hotkey_layers):
     """Check configured direct input identities on the two emulated main slots."""
     pads = {}
+    cancellations = {}
     pads_with_actions = set()
     sdl_enabled = None
     for section, default in (("pad1", "DualShock2"), ("pad2", "None")):
@@ -601,9 +612,13 @@ def _check_coop_bindings(controls, layers, *, hotkey_layers):
         for key in ("deadzone", "buttondeadzone"):
             _coop_setting(layers, section, key, "0", _COOP_ZERO)
         _coop_setting(layers, section, "axisscale", "1.33", rf"{_COOP_ONE}|1\.330*")
-        _coop_setting(layers, section, "pressuremodifier", "1", rf"{_COOP_ONE}|0\.50*")
+        pressure_modifier = _coop_setting(
+            layers, section, "pressuremodifier", "1", rf"{_COOP_ONE}|{_COOP_HALF}"
+        )
+        can_rescale_pressure = re.fullmatch(_COOP_HALF, pressure_modifier) is not None
 
         inputs = {}
+        cancellations[section] = {}
         for (pad, action), values in controls.items():
             if pad != section or not any(values):
                 continue
@@ -621,9 +636,16 @@ def _check_coop_bindings(controls, layers, *, hotkey_layers):
                 "1",
                 rf"{_COOP_ZERO}|{_COOP_ONE}",
             )
-            if re.fullmatch(_COOP_ZERO, scale):
+            # A zero-valued Pressure event still rescales held button bytes
+            # when the pad's modifier is 0.50.
+            rescales_pressure = action == "pressure" and can_rescale_pressure
+            zero_scale = re.fullmatch(_COOP_ZERO, scale)
+            if zero_scale and not rescales_pressure:
                 continue
-            _coop_setting((controls,), section, f"{action}deadzone", "0", _COOP_ZERO)
+            # Zero scale already produces zero, regardless of binding deadzone.
+            if not zero_scale:
+                _coop_setting((controls,), section, f"{action}deadzone", "0", _COOP_ZERO)
+            action_inputs = {}
             for value in filter(None, values):
                 parts = [part.strip(" \t") for part in value.split("&")]
                 if len(parts) > _COOP_MAX_CHORD_KEYS or not all(parts):
@@ -651,10 +673,28 @@ def _check_coop_bindings(controls, layers, *, hotkey_layers):
                     )
                 # PCSX2 uses axis handlers for all direct pad actions. A
                 # member can activate the pad without the rest of the chord.
-                for key in keys:
-                    inputs.setdefault(key, location)
-                if action not in ("analog", "pressure"):
-                    pads_with_actions.add(section)
+                action_inputs.update(dict.fromkeys(keys))
+            if not action_inputs:
+                continue
+            direct = action not in ("analog", "pressure")
+            if direct:
+                pads_with_actions.add(section)
+            drivers = {_coop_event_key(key): key for key in action_inputs}
+            for key in action_inputs:
+                inputs.setdefault(key, location)
+                if opposite := _coop_opposite_stick_key(key):
+                    if rescales_pressure:
+                        inputs.setdefault(opposite, location)
+                    elif direct and len(drivers) > 1:
+                        # The inactive sign writes zero, canceling a distinct
+                        # driver of this action without arming any shortcut.
+                        own_event = _coop_event_key(key)
+                        driver = next(
+                            value for event, value in drivers.items() if event != own_event
+                        )
+                        cancellations[section].setdefault(
+                            opposite, (key, location, driver)
+                        )
         pads[section] = inputs
 
     for key, first in pads["pad1"].items():
@@ -662,6 +702,13 @@ def _check_coop_bindings(controls, layers, *, hotkey_layers):
             raise ProfileError(
                 f"Co-op binding overlap: {key} is mapped to {first} and {second}"
             )
+    for section, other in (("pad1", "pad2"), ("pad2", "pad1")):
+        for key, (opposite, location, driver) in cancellations[section].items():
+            if source := pads[other].get(key):
+                raise ProfileError(
+                    f"Co-op binding overlap: {key} ({source}) sends zero via "
+                    f"{opposite} ({location}), clearing that action while {driver} is held"
+                )
     for section in pads:
         if section not in pads_with_actions:
             raise ProfileError(
