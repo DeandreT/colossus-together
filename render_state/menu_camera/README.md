@@ -20,6 +20,18 @@ and again after restoring. The component has no runtime wiring.
   eventual published flag match. A per-read sequence proves freshness only;
   it and the addresses cannot prove continuity through a wait. Pass unknown
   identity when continuity cannot be established.
+- For a clean fullscreen approval, attest each actual cached shadow bank
+  independently in the same coherent read. Verify its binding and both drawing
+  contexts against independently known full dimensions, viewports, and color
+  and depth targets. Only then set the corresponding `fullscreen_bank_seq`
+  to that read's nonzero `evidence_seq`. A clear dirty flag, successful restore
+  callback, previously verified bank, or the other bank's confirmation cannot
+  supply this evidence.
+  Leave the field zero when the bank cannot be verified. Missing or stale
+  confirmations withhold approval. Classification, split, fade-only, and
+  entering dirty fullscreen drain/restore do not require a confirmation.
+  The API checks the sequence values; the caller must establish the binding and
+  geometry. Existing drain, lifetime, and lifecycle obligations still apply.
 - Use the action from a successful `mcd_consume_render` as permission to draw.
   The fullscreen fallback from `mcd_query_effective_mode` is not permission to
   draw. Use the effective mode for presentation, HUDs, and effects of the
@@ -35,3 +47,8 @@ and again after restoring. The component has no runtime wiring.
   [late per-view health and grip draw](late_hud/README.md) are separate
   components. The [ordinary finish caller](finish/README.md) sequences them
   after early selection work without changing selection cadence.
+
+`McdEvidence` appends two `uint64_t` fields as `fullscreen_bank_seq[2]`. Prior
+member offsets are unchanged; `sizeof(McdEvidence)` grows from 184 to 200 bytes
+on the tested host and R5900 EABI. Recompile all callers and update any mirrored
+evidence layout before using this interface.

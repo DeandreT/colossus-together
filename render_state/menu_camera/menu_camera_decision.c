@@ -430,11 +430,18 @@ McdStatus mcd_classify_evidence(
     return classify_split(out);
 }
 
-static void publish_ready(
+static McdStatus publish_ready(
     McdState *st,
     uint32_t captured_camera,
     const McdEvidence *ev,
     const McdClassification *cls) {
+    /* The final read already established a nonzero, fresh evidence sequence. */
+    if (cls->effective_mode == MCD_MODE_FULLSCREEN &&
+        (ev->fullscreen_bank_seq[0] != ev->evidence_seq ||
+         ev->fullscreen_bank_seq[1] != ev->evidence_seq)) {
+        fail_closed(st, MCD_PHASE_FAILED, MCD_REASON_REJECTED);
+        return MCD_ERR_MISSING_EVIDENCE;
+    }
     st->veto = cls->veto;
     st->effective_mode = cls->effective_mode;
     st->effective_valid = 1u;
@@ -447,6 +454,7 @@ static void publish_ready(
     st->render_consumed = 0u;
     st->phase = MCD_PHASE_READY;
     st->last_reason = cls->reason;
+    return MCD_OK;
 }
 
 static McdStatus read_and_validate_step(
@@ -570,8 +578,7 @@ McdStatus mcd_prepare_render(
     /* Split gameplay or clean fullscreen requires no drain/restore yield. */
     if (cls1.effective_mode == MCD_MODE_SPLIT || ev1.shadow_local_dirty == 0u) {
         st->in_prepare = 0u;
-        publish_ready(st, captured_camera, &ev1, &cls1);
-        return MCD_OK;
+        return publish_ready(st, captured_camera, &ev1, &cls1);
     }
 
     /* Dirty fullscreen: drain (may yield), then mandatory post-yield re-read
@@ -607,8 +614,7 @@ McdStatus mcd_prepare_render(
         /* Gameplay resumed during drain with unchanged incarnation & bindings:
          * skip fullscreen restore and approve SPLIT. */
         st->in_prepare = 0u;
-        publish_ready(st, captured_camera, &ev2, &cls2);
-        return MCD_OK;
+        return publish_ready(st, captured_camera, &ev2, &cls2);
     }
 
     if (ev2.shadow_local_dirty != 0u) {
@@ -645,13 +651,11 @@ McdStatus mcd_prepare_render(
         }
 
         st->in_prepare = 0u;
-        publish_ready(st, captured_camera, &ev3, &cls3);
-        return MCD_OK;
+        return publish_ready(st, captured_camera, &ev3, &cls3);
     }
 
     st->in_prepare = 0u;
-    publish_ready(st, captured_camera, &ev2, &cls2);
-    return MCD_OK;
+    return publish_ready(st, captured_camera, &ev2, &cls2);
 }
 
 McdStatus mcd_consume_render(

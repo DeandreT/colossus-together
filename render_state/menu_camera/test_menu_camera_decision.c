@@ -40,6 +40,7 @@ struct Fixture {
     uint64_t sequence;
     unsigned reads, drains, restores;
     unsigned stale_read, failed_read;
+    unsigned verified_bank_mask, proof_read;
     int drain_error, restore_error, leave_dirty;
     DuringWait during_read, during_drain, during_restore;
 };
@@ -54,6 +55,12 @@ static int read_evidence(void *user, uint32_t incoming, McdEvidence *out)
     if (f->reads != f->stale_read) ++f->sequence;
     *out = f->live;
     out->evidence_seq = f->sequence;
+    if (!f->proof_read || f->proof_read == f->reads) {
+        for (unsigned bank = 0; bank < 2; ++bank) {
+            if (f->verified_bank_mask & (1u << bank))
+                out->fullscreen_bank_seq[bank] = f->sequence;
+        }
+    }
     return 1;
 }
 
@@ -153,6 +160,7 @@ static void test_camera_selection(void)
 
     ++f.live.frame_id;
     f.live.attested_camera = MAIN_VIEW;
+    f.verified_bank_mask = 3; /* Both synthetic banks separately verified. */
     assert(prepare(&f, MAIN_VIEW) == MCD_OK);
     assert(consume(&f, OTHER_VIEW, &action) == MCD_ERR_CAMERA_MISMATCH);
     assert(action == MCD_RENDER_REJECT);
@@ -314,6 +322,8 @@ static void test_restore(void)
         f.leave_dirty = cases[i].leave_dirty;
         f.stale_read = cases[i].stale_read;
         f.failed_read = cases[i].failed_read;
+        f.verified_bank_mask = 3; /* Independent evidence on the restore read. */
+        f.proof_read = 3;
         assert(prepare(&f, MAIN_VIEW) == cases[i].expected);
         assert(f.reads == cases[i].reads && f.drains == 1 && f.restores == cases[i].restores);
         if (cases[i].expected == MCD_OK) {
@@ -335,6 +345,68 @@ static void test_restore(void)
     assert(prepare(&f, MAIN_VIEW) == MCD_OK);
     assert(f.drains == 1 && !f.restores);
     complete(&f, MCD_RENDER_SPLIT, MCD_MODE_SPLIT);
+}
+
+static void report_clean(Fixture *f)
+{
+    f->live.shadow_local_dirty = 0;
+}
+
+static void replay_bank_sequences(Fixture *f)
+{
+    f->live.fullscreen_bank_seq[0] = f->sequence;
+    f->live.fullscreen_bank_seq[1] = f->sequence;
+}
+
+static void clean_with_replayed_banks(Fixture *f)
+{
+    report_clean(f);
+    replay_bank_sequences(f);
+}
+
+static void expect_missing_fullscreen_proof(Fixture *f)
+{
+    McdRenderAction action = MCD_RENDER_FULLSCREEN_ORIGINAL;
+    assert(prepare(f, MAIN_VIEW) == MCD_ERR_MISSING_EVIDENCE);
+    assert(f->state.phase == MCD_PHASE_FAILED);
+    assert(consume(f, MAIN_VIEW, &action) == MCD_ERR_NOT_APPROVED && action == MCD_RENDER_REJECT);
+}
+
+static void test_fullscreen_bank_evidence(void)
+{
+    for (unsigned final_read = 1; final_read <= 3; ++final_read) {
+        for (unsigned mask = 0; mask < 4; ++mask) {
+            Fixture f;
+            start(&f);
+            f.live.pause_flags = 1;
+            f.live.lifecycle_published = final_read != 2; /* Also cover withdrawal. */
+            f.live.shadow_local_dirty = final_read != 1;
+            if (final_read == 2) f.during_drain = report_clean;
+            /* No confirmations in the dirty reads that allow work to start. */
+            f.proof_read = final_read;
+            f.verified_bank_mask = mask;
+            if (mask == 3) {
+                assert(prepare(&f, MAIN_VIEW) == MCD_OK);
+                complete(&f, MCD_RENDER_FULLSCREEN_ORIGINAL, MCD_MODE_FULLSCREEN);
+            } else {
+                expect_missing_fullscreen_proof(&f);
+            }
+            assert(f.reads == final_read && f.state.last_evidence_seq == final_read);
+            assert(f.drains == (unsigned)(final_read > 1) && f.restores == (unsigned)(final_read == 3));
+        }
+    }
+
+    for (unsigned final_read = 2; final_read <= 3; ++final_read) {
+        Fixture f;
+        start(&f);
+        f.live.pause_flags = f.live.shadow_local_dirty = 1;
+        if (final_read == 2) f.during_drain = clean_with_replayed_banks;
+        else f.during_restore = replay_bank_sequences;
+        f.proof_read = final_read;
+        f.verified_bank_mask = 1; /* One bank fresh, the other from before the yield. */
+        expect_missing_fullscreen_proof(&f);
+        assert(f.state.last_evidence_seq == final_read);
+    }
 }
 
 static void test_consumer_identity(void)
@@ -443,6 +515,7 @@ int main(void)
     test_fullscreen_vetoes();
     test_identity_during_waits();
     test_restore();
+    test_fullscreen_bank_evidence();
     test_consumer_identity();
     test_callback_reentry();
     test_frame_fences();

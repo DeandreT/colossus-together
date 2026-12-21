@@ -11,6 +11,7 @@ typedef struct {
     uint64_t reads;
     unsigned drains;
     unsigned restores;
+    unsigned verified_bank_mask;
 } Build;
 
 static int read_evidence(void *user, uint32_t incoming, McdEvidence *out)
@@ -20,6 +21,10 @@ static int read_evidence(void *user, uint32_t incoming, McdEvidence *out)
     *out = build->evidence;
     out->attested_camera = incoming;
     out->evidence_seq = ++build->reads;
+    for (unsigned bank = 0; bank < 2; ++bank) {
+        if (build->verified_bank_mask & (1u << bank))
+            out->fullscreen_bank_seq[bank] = out->evidence_seq;
+    }
     return 1;
 }
 
@@ -146,6 +151,7 @@ static void pause_and_resume(void)
     build.evidence.pause_flags = 1;
     build.evidence.camera_state = 2;
     build.evidence.shadow_local_dirty = 1;
+    build.verified_bank_mask = 3;
     draw_frame(&build, MCH_BUILD_FULLSCREEN);
     assert(build.drains == 1 && build.restores == 1);
     MchSubmission paused = frame_for(&build, 101, 41);
@@ -162,6 +168,7 @@ static void pause_and_resume(void)
 
     start_frame(&build, 4);
     build.evidence.camera_state = 0;
+    build.verified_bank_mask = 0;
     draw_frame(&build, MCH_BUILD_SPLIT);
     expect_copy(&state, &transitioning); /* Current split cannot re-label prior fullscreen. */
     MchSubmission resumed = frame_for(&build, 103, 41);
@@ -221,6 +228,7 @@ static void withdrawal_and_reuse(void)
     build.evidence.lifecycle_published = 0;
     build.evidence.flags &= ~MCD_EV_OWNER_VALID;
     build.evidence.owner_retired = 1;
+    build.verified_bank_mask = 3;
     draw_frame(&build, MCH_BUILD_FULLSCREEN);
     MchSubmission withdrawn = frame_for(&build, 101, 71);
     withdrawn.copy.source_id = 302; /* Preserve the prior binding independently. */
@@ -239,6 +247,7 @@ static void withdrawal_and_reuse(void)
     build.evidence.lifecycle_published = 1;
     build.evidence.flags |= MCD_EV_OWNER_VALID;
     build.evidence.owner_retired = 0;
+    build.verified_bank_mask = 0;
     draw_frame(&build, MCH_BUILD_SPLIT);
     expect_copy(&state, &withdrawn);
 }

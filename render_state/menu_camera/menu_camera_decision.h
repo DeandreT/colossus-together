@@ -97,7 +97,7 @@ typedef struct {
     uint32_t pause_flags;         /* 0 = unpaused; nonzero = paused */
     uint32_t active_view_outside; /* 1 = outside active view; 0 = nested/invalid */
     uint32_t drain_error;         /* 0 = healthy; nonzero = latched drain fault */
-    uint32_t shadow_local_dirty;  /* 0 = clean fullscreen state, 1 = dirty split state */
+    uint32_t shadow_local_dirty;  /* 0 = no local-dirty flag, 1 = dirty split state */
 
     /* Incoming captured_camera object identity attestation (required on ALL
      * paths, including when owner_retired == 1 or no live owner is present).
@@ -129,6 +129,12 @@ typedef struct {
      * (e.g., renderer state block, private per-view cameras, McdState). */
     uint32_t excluded_count;
     McdRange excluded[MCD_MAX_EXCLUDED];
+
+    /* For each exact fullscreen shadow bank, set to this read's evidence_seq
+     * only after independently verifying its binding, both drawing contexts,
+     * full geometry and targets. Leave zero when unproved. A clear dirty flag,
+     * restore return, or confirmation of the other bank is not evidence. */
+    uint64_t fullscreen_bank_seq[2];
 } McdEvidence;
 
 typedef enum {
@@ -225,7 +231,8 @@ typedef struct {
      * fullscreen state clean (shadow_local_dirty == 0). Because a general
      * caller callback may yield, mcd_prepare_render re-reads fresh evidence
      * and re-verifies exact camera/owner/lifecycle/incarnation identity and
-     * clean shadow state after restore_fullscreen returns. Any future native
+     * clean shadow state after restore_fullscreen returns. That result does
+     * not attest either bank; the subsequent read must verify each. A native
      * implementation must still separately prove non-reentrancy and shadow
      * re-init safety. Return 0 on success. */
     int (*restore_fullscreen)(void *user, uint32_t prior_split_fence_completed);
@@ -292,9 +299,9 @@ McdStatus mcd_classify_evidence(
 
 /* Pre-render preparation: validates fresh evidence, drains if dirty fullscreen,
  * re-reads strictly newer evidence after drain and after restore_fullscreen,
- * enforces identical camera data, owner identity, lifecycle, and incarnation
- * generation across any yield, and publishes one-shot render approval plus
- * incarnation-bound same-frame decision state. */
+ * and verifies identical camera, owner, lifecycle, and incarnation across
+ * yields. Fullscreen approval requires both bank confirmations on the final
+ * clean read. Publishes a one-shot approval and same-frame decision state. */
 McdStatus mcd_prepare_render(
     McdState *st,
     uint64_t frame_id,

@@ -34,6 +34,7 @@ typedef struct {
     int fault, events[40], layer;
     size_t used;
     uint32_t builder, current_reads;
+    unsigned verified_bank_mask;
 } Fixture;
 
 static Fixture *drawing;
@@ -73,6 +74,10 @@ static int read_evidence(void *user, uint32_t incoming, McdEvidence *out)
     f->evidence.attested_camera = incoming;
     f->evidence.evidence_seq++;
     *out = f->evidence;
+    for (unsigned bank = 0; bank < 2; ++bank) {
+        if (f->verified_bank_mask & (1u << bank))
+            out->fullscreen_bank_seq[bank] = out->evidence_seq;
+    }
     return 1;
 }
 
@@ -355,6 +360,7 @@ static void pending_copy_read_retry(void)
     refused_without_read(&f, &calls, 1);
 
     ++f.evidence.identity_gen;
+    f.verified_bank_mask = 3;
     assert(run(&f, &calls, 2, 0) == MENU_FINISH_OK);
     TRACE(&f, SHADOW_DRAIN, RESTORE, DRAW_FULL, LATE, OUTER, PROOF, COPY, SUBMIT);
     assert(f.state.decision.max_identity_gen == generation + 1u &&
@@ -422,6 +428,7 @@ static void later_unavailable_reads(void)
     Fixture f;
     MenuFinishCallbacks calls = setup(&f);
     f.evidence.pause_flags = 1;
+    f.verified_bank_mask = 3;
     assert(run(&f, &calls, 1, 0) == MENU_FINISH_OK);
     TRACE(&f, DRAW_FULL, LATE, OUTER, SUBMIT);
     calls.current = controlled_current;
@@ -447,6 +454,7 @@ static void ordinary(void)
     assert(run(&f, &calls, 1, 0) == MENU_FINISH_OK);
     TRACE(&f, SPLIT_EVENTS, LATE, SUBMIT);
     f.evidence.pause_flags = 1;
+    f.verified_bank_mask = 3;
     assert(run(&f, &calls, 2, 0) == MENU_FINISH_OK);
     TRACE(&f, SHADOW_DRAIN, RESTORE, DRAW_FULL, LATE, OUTER, PROOF, COPY, SUBMIT);
     assert(f.words[0xe0 / 4] == 1 && f.submitted.build == MCH_BUILD_FULLSCREEN);
@@ -478,6 +486,21 @@ static void restoration(void)
     f.fault = CHANGED_DURING_DRAIN;
     assert(run(&f, &calls, 1, 0) == MENU_FINISH_BUILD_FAILED);
     TRACE(&f, SHADOW_DRAIN);
+    expect_next_held(&f, &calls);
+}
+
+static void missing_bank_proof_after_restore(void)
+{
+    Fixture f;
+    const MenuFinishCallbacks calls = setup(&f);
+    assert(run(&f, &calls, 1, 0) == MENU_FINISH_OK);
+    TRACE(&f, SPLIT_EVENTS, LATE, SUBMIT);
+    f.evidence.pause_flags = 1;
+    assert(f.evidence.shadow_local_dirty == 1 && f.verified_bank_mask == 0);
+    assert(run(&f, &calls, 2, 0) == MENU_FINISH_BUILD_FAILED);
+    TRACE(&f, SHADOW_DRAIN, RESTORE);
+    assert(!f.evidence.shadow_local_dirty && f.state.decision.phase == MCD_PHASE_FAILED);
+    assert(f.state.handoff.phase == MCH_PENDING_COPY && f.state.handoff.record.submission_id == 101);
     expect_next_held(&f, &calls);
 }
 
@@ -522,6 +545,7 @@ static void refused_finishes(void)
 
     calls = setup(&f);
     f.evidence.pause_flags = 1;
+    f.verified_bank_mask = 3;
     f.fault = FAILED_OUTER;
     assert(f.state.handoff.phase == MCH_EMPTY);
     assert(run(&f, &calls, 1, 0) == MENU_FINISH_BUILD_FAILED);
@@ -759,6 +783,7 @@ static void transitions(void)
 
     next_surface = geometry(640, 448, 320, 390, 0);
     f.evidence.pause_flags = 1;
+    f.verified_bank_mask = 3;
     assert(run(&f, &calls, 2, 0) == MENU_FINISH_OK);
     TRACE(&f, SHADOW_DRAIN, RESTORE, DRAW_FULL, LATE, OUTER, PROOF, COPY, SUBMIT);
     assert(route == COPY_ROUTE_SPLIT);
@@ -847,6 +872,7 @@ int main(int argc, char **argv)
         later_unavailable_reads();
         ordinary();
         restoration();
+        missing_bank_proof_after_restore();
         refused_finishes();
         view_closure();
         refused_handoffs();
@@ -862,6 +888,7 @@ int main(int argc, char **argv)
     (void)later_unavailable_reads;
     (void)ordinary;
     (void)restoration;
+    (void)missing_bank_proof_after_restore;
     (void)refused_finishes;
     (void)view_closure;
     (void)refused_handoffs;

@@ -26,6 +26,7 @@ static LateHudState hud;
 static LateHudFrame current;
 static McdState decision;
 static McdEvidence evidence;
+static unsigned verified_bank_mask;
 static Bank banks[2];
 
 static int map_test_dcs(void) {
@@ -113,6 +114,10 @@ static int read_evidence(void *user, uint32_t camera, McdEvidence *out) {
     assert(camera == evidence.attested_camera);
     ++evidence.evidence_seq;
     *out = evidence;
+    for (unsigned bank = 0; bank < 2; ++bank) {
+        if (verified_bank_mask & (1u << bank))
+            out->fullscreen_bank_seq[bank] = out->evidence_seq;
+    }
     return 1;
 }
 static int unexpected_drain(void *user) {
@@ -153,6 +158,7 @@ static void setup(void) {
     dc_words[1][0x60 / 4] = 0x6030;
     dc_words[1][0x64 / 4] = 0x5230;
     current = (LateHudFrame){1, 4, 1};
+    verified_bank_mask = 0;
     evidence = (McdEvidence){
         .flags = MCD_EV_FRAME_VALID | MCD_EV_LIFECYCLE_VALID | MCD_EV_PAUSE_VALID |
                  MCD_EV_MANAGER_VALID | MCD_EV_OWNER_VALID | MCD_EV_CAMERA_ID_VALID |
@@ -233,6 +239,7 @@ static void expect_draw(uint32_t view, uint32_t y) {
 static void fullscreen_regression(void) {
     setup();
     evidence.pause_flags = 1;
+    verified_bank_mask = 3;
     prepare();
     consume(MCD_RENDER_FULLSCREEN_ORIGINAL);
     LateHudView view = select_view(0);
@@ -355,6 +362,7 @@ static void invalidated_or_fullscreen(void) {
     setup();
     evidence.camera_mode = 6;
     evidence.cutout = 1;
+    verified_bank_mask = 3;
     prepare();
     consume(MCD_RENDER_FULLSCREEN_ORIGINAL);
     LateHudView view = select_view(1);
@@ -368,6 +376,7 @@ static void invalidated_or_fullscreen(void) {
     current.frame_id = 3;
     evidence.camera_mode = 1;
     evidence.cutout = 0;
+    verified_bank_mask = 0;
     prepare();
     consume(MCD_RENDER_SPLIT);
     view = select_view(1);
