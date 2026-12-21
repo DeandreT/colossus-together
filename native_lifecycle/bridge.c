@@ -298,7 +298,30 @@ static int max_bits(float value, uint32_t *bits) {
         (v.u & 0x7f800000u) != 0x7f800000u;
 }
 
-int nl_bridge_publish_actor(void *user, NLContext *c) {
+static int valid_vitals(const NLTravelVitals *v) {
+    return v->hp_bits && v->hp_bits < 0x7f800000u &&
+        (v->grip_bits < 0x7f800000u || v->grip_bits == 0x80000000u);
+}
+
+int nl_bridge_capture_travel_vitals(NLBridge *b, NLContext *c, NLTravelVitals *out) {
+    NLTravelVitals v;
+    if (!out || !context(b, c) || (c->phase != NL_ACTIVE && c->phase != NL_BUILDING) ||
+        c->withdrawn != 1 || c->held || c->parent_requested || c->pending_creations ||
+        c->error || c->cleanup_error ||
+        (c->phase == NL_BUILDING &&
+         (c->teardown_needed != 1 || !eq(b, b->config.view + 0x144, 0))) ||
+        !canonical(b, c) || !owned(b, c) ||
+        !pointer_eq(b, b->config.routing, c->actor.object) ||
+        !eq(b, b->config.survival_bank + 16, 1) ||
+        !eq(b, b->config.charge_bank + 8, 1) ||
+        !read32(b, b->config.survival_bank + 8, &v.hp_bits) ||
+        !read32(b, b->config.survival_bank + 12, &v.grip_bits) ||
+        !valid_vitals(&v)) return 0;
+    *out = v;
+    return 1;
+}
+
+static int publish_actor(void *user, NLContext *c, const NLTravelVitals *v) {
     NLBridge *b = user;
     uint32_t hp, grip, w, i;
     uint32_t s[8], q[8];
@@ -307,6 +330,13 @@ int nl_bridge_publish_actor(void *user, NLContext *c) {
         !eq(b, b->config.horse + 4, 0) || !eq(b, b->config.routing, 0) ||
         !max_bits(b->config.get_max_hp(c->actor.object), &hp) ||
         !max_bits(b->config.get_max_grip(c->actor.object), &grip) || !work(b, c, &w)) return 0;
+    if (v) {
+        uint32_t remaining_grip = v->grip_bits & 0x7fffffffu; /* normalize -0 */
+        if (!valid_vitals(v)) return 0;
+        /* Positive finite binary32 words have numeric ordering. Never scale up. */
+        if (v->hp_bits < hp) hp = v->hp_bits;
+        if (remaining_grip < grip) grip = remaining_grip;
+    }
     s[0] = q[0] = c->actor.object; s[1] = q[1] = c->generation;
     s[2] = hp; s[3] = grip; s[4] = s[5] = s[6] = s[7] = 0;
     q[2] = q[3] = 0; q[4] = 1; q[5] = q[6] = q[7] = 0;
@@ -331,6 +361,14 @@ int nl_bridge_publish_actor(void *user, NLContext *c) {
         write32(b, b->config.horse + 4, c->actor.object) &&
         write32(b, b->config.routing, c->actor.object);
 }
+int nl_bridge_publish_actor(void *user, NLContext *c) {
+    return publish_actor(user, c, 0);
+}
+
+int nl_bridge_publish_travel_actor(void *user, NLContext *c, const NLTravelVitals *v) {
+    return v && publish_actor(user, c, v);
+}
+
 int nl_bridge_refresh_actor_work(NLBridge *b, NLContext *c) {
     uint32_t w;
     return context(b, c) && canonical(b, c) && owned(b, c) && work(b, c, &w) &&

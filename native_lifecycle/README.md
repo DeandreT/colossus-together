@@ -136,6 +136,32 @@ normal return restores the full original stack and return-address registers.
 An emulator reporting running is not evidence of scene progression; verify an
 advancing render counter and preserve any stalled scheduler state for diagnosis.
 
+## Opt-in P2 travel vitals
+
+Use one zero-initialized `NLTravelState` with `nl_controller_pump_travel` for
+every pump of an opted-in controller. A nonzero, increasing episode number
+attests positively identified non-death travel in the same uninterrupted
+campaign session, from the first ACTIVE barrier through the replacement's
+ACTIVE commit. A gate sequence, a barrier, or unchanged P1 identity alone
+does not supply that authority. Keep the episode number across intervening
+loads or readiness loss if continuity is independently known. Pass zero
+on explicit disable, cancellation, or loss of authority, even if a barrier
+also sets `desired_active=0`. Report team death and P1 transition normally.
+
+The first authorized barrier can arrive during an earlier readiness-only
+withdrawal, before deletion starts. This requires continuous observation of
+the same live actors and generation, with no intervening disable, unauthorized
+barrier, exit, death, or fault. Readiness alone never authorizes carry or
+holds recreation. Once armed, keep the episode on every pump even if the
+barrier briefly clears while activation is still desired.
+
+The controller consumes each saved pair once. If an unexposed provisional
+build is cancelled normally, it can save only that build's live READY bank
+after withdrawal and complete inventory, immediately before deletion.
+Exact final-free and owner acknowledgement are still required before trying
+a fresh generation. Invalid evidence holds recreation, not retirement.
+Legacy callers continue using `nl_controller_pump`.
+
 ## Offline checks
 
 Run `python -m unittest discover -s tests -p 'test_native_lifecycle*.py' -v`.

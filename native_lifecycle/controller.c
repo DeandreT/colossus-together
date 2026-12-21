@@ -90,7 +90,25 @@ static NLResult withdraw(NLController *d) {
     d->withdrawn_render = d->input.completed_render;
     return NL_OK;
 }
-static NLResult cleanup(NLController *d) {
+enum { TRAVEL_NONE, TRAVEL_READINESS, TRAVEL_ARMED, TRAVEL_SAVED, TRAVEL_PUBLISHED, TRAVEL_BLOCKED };
+
+static void clear_travel(NLTravelState *t, uint32_t state) {
+    t->state = state;
+    t->canonical_id = t->actor_id = t->generation = t->vitals.hp_bits = t->vitals.grip_bits = 0;
+}
+
+static void invalidate_travel(NLTravelState *t) {
+    if (t && t->state != TRAVEL_NONE)
+        clear_travel(t, t->state == TRAVEL_READINESS ? TRAVEL_NONE : TRAVEL_BLOCKED);
+}
+
+static int travel_p1_live(const NLController *d) {
+    NLObject p1 = {d->bridge->canonical_object, d->bridge->canonical_id};
+    return equal(d->input.canonical_p1, p1) && equal(d->ctx->canonical_p1, p1) &&
+        observed(d, p1) == NL_LIVE;
+}
+
+static NLResult cleanup(NLController *d, NLTravelState *travel) {
     NLResult r, discovery_error = NL_OK;
     int discovered;
     if (d->cleanup_discovered == 2 || d->ctx->cleanup_error) return NL_LATCHED;
@@ -125,6 +143,14 @@ static NLResult cleanup(NLController *d) {
         if (!d->ctx->error) d->ctx->error = NL_STALE;
         return fault(d, NL_STALE);
     }
+    if (travel && travel->state == TRAVEL_PUBLISHED) {
+        /* A cancelled, protected spawn consumed its old pair. Read only this
+         * generation's new pair, after withdrawal and all ownership checks. */
+        if (!d->view_exposed && d->cleanup_discovered == 1 && !d->fault &&
+            travel_p1_live(d) && nl_bridge_capture_travel_vitals(d->bridge, d->ctx, &travel->vitals))
+            travel->state = TRAVEL_SAVED;
+        else clear_travel(travel, TRAVEL_BLOCKED);
+    }
     r = d->ctx->error ? retire_failed_build(d->ctx) : cancel_build(d->ctx);
     if (r) return fault(d, r);
     return discovery_error;
@@ -136,7 +162,7 @@ static NLResult build_failure(NLController *d, NLResult r) {
     d->retiring = 1;
     /* A failed atomic constructor batch never returns without attempting safe
      * cleanup. An uncertain/unknown ownership failure remains quarantined. */
-    return cleanup(d) == NL_OK ? r : d->fault;
+    return cleanup(d, 0) == NL_OK ? r : d->fault;
 }
 int nl_controller_init(NLController *d, NLContext *c, NLBridge *b,
                        const NLControllerFunctions *f) {
@@ -228,18 +254,94 @@ int nl_controller_reprepare(NLController *d) {
     d->fault = NL_OK;
     return 1;
 }
-static NLResult pump(NLController *d) {
+static int travel_active_live(const NLController *d) {
+    const NLContext *c = d->ctx;
+    return c->phase == NL_ACTIVE && c->canonical_p1_verified &&
+        c->generation && c->generation == c->current_generation &&
+        c->generation == d->bridge->generation && !c->held && !c->parent_requested &&
+        !equal(c->actor, c->canonical_p1) && observed(d, c->actor) == NL_LIVE &&
+        travel_p1_live(d) && !c->error && !c->cleanup_error && !d->fault && !d->bridge->fault;
+}
+
+static void track_travel_actor(const NLController *d, NLTravelState *t, uint32_t state) {
+    t->state = state;
+    t->generation = d->ctx->generation;
+    t->canonical_id = d->bridge->canonical_id;
+    t->actor_id = d->ctx->actor.allocation;
+}
+
+static void update_travel(NLController *d, NLTravelState *t, uint32_t episode) {
+    NLContext *c = d->ctx;
+    const NLControllerInput *s = &d->input;
+    int fresh = episode > t->episode;
+    int before_withdrawal = c->phase == NL_ACTIVE && !d->retiring && !d->withdrawn && !c->withdrawn;
+    if (s->team_death || s->p1_transition || d->pending_death) {
+        if (fresh) t->episode = episode;
+        clear_travel(t, TRAVEL_NONE);
+        return;
+    }
+    if (t->state == TRAVEL_READINESS) {
+        /* A readiness-only stop is not a trip. Only the first positively
+         * authorized barrier can promote this still-live withdrawal. */
+        if (d->retiring && d->withdrawn && c->withdrawn && travel_active_live(d) &&
+            t->generation == c->generation && t->canonical_id == d->bridge->canonical_id &&
+            t->actor_id == c->actor.allocation) {
+            if (s->resource_barrier && fresh) {
+                t->episode = episode;
+                t->state = TRAVEL_ARMED;
+                return;
+            }
+            if (!s->resource_barrier && !episode && s->desired_active) return;
+        }
+        clear_travel(t, TRAVEL_NONE);
+    }
+    if (t->state != TRAVEL_NONE) {
+        if (t->state != TRAVEL_BLOCKED &&
+            (episode != t->episode || t->generation != c->generation ||
+             t->generation != d->bridge->generation || t->canonical_id != d->bridge->canonical_id ||
+             (!s->desired_active && !s->resource_barrier) || c->error || c->cleanup_error ||
+             !travel_p1_live(d) || d->fault || d->bridge->fault ||
+             (t->state == TRAVEL_ARMED &&
+              (t->actor_id != c->actor.allocation || !travel_active_live(d)))))
+            clear_travel(t, TRAVEL_BLOCKED);
+        if (fresh) t->episode = episode;
+        return;
+    }
+    if (!episode) {
+        if (before_withdrawal && s->desired_active && !s->gameplay_ready &&
+            !s->resource_barrier && travel_active_live(d))
+            track_travel_actor(d, t, TRAVEL_READINESS);
+        return;
+    }
+    /* A consumed episode can linger on the same ACTIVE player, but cannot
+     * authorize another retirement or a spawn reached without a capture. */
+    if (!fresh && c->phase == NL_ACTIVE && !d->retiring && !s->resource_barrier) return;
+    if (fresh) t->episode = episode;
+    if (!fresh || !before_withdrawal || !s->resource_barrier || !travel_active_live(d)) {
+        clear_travel(t, TRAVEL_BLOCKED);
+        return;
+    }
+    track_travel_actor(d, t, TRAVEL_ARMED);
+}
+
+static int publish_travel(void *user, NLContext *c) {
+    return nl_bridge_publish_travel_actor(c->user, c, user);
+}
+
+static NLResult pump(NLController *d, NLTravelState *travel, uint32_t episode) {
     NLContext *c = d->ctx;
     const NLControllerInput *s = &d->input;
     NLResult r;
     uint32_t i;
-    int stop, valid;
+    int stop, valid, restoring;
+    int travel_exit = travel && s->p1_transition;
     if (s->team_death) {
         if (!s->death_epoch || s->death_epoch < d->handled_death ||
             (d->pending_death && s->death_epoch != d->pending_death))
             return fault(d, NL_STALE);
         if (s->death_epoch > d->handled_death) d->pending_death = s->death_epoch;
     }
+    if (travel) update_travel(d, travel, episode);
     stop = !s->desired_active || !s->gameplay_ready || s->resource_barrier ||
            s->team_death || d->pending_death || d->bridge->fault ||
            !equal(s->canonical_p1, c->canonical_p1) ||
@@ -263,6 +365,15 @@ static NLResult pump(NLController *d) {
         if (!merge_visuals(c)) return fault(d, NL_STALE);
         if (children_final(d) < 0 || observed(d, c->actor) != NL_LIVE)
             return fault(d, NL_STALE);
+        if (travel && travel->state == TRAVEL_ARMED) {
+            if (c->fn.publish_actor == nl_bridge_publish_actor &&
+                travel->actor_id == c->actor.allocation && travel_p1_live(d) &&
+                nl_bridge_capture_travel_vitals(d->bridge, c, &travel->vitals)) {
+                travel->state = TRAVEL_SAVED;
+                travel->actor_id = 0;
+            } else clear_travel(travel, TRAVEL_BLOCKED);
+        }
+        if (travel && travel->state == TRAVEL_READINESS) clear_travel(travel, TRAVEL_NONE);
         r = begin_retire(c);
         return r ? fault(d, r) : NL_OK;
     }
@@ -285,13 +396,13 @@ static NLResult pump(NLController *d) {
     if (c->phase == NL_BUILDING) {
         if (c->error) {
             fault(d, c->error);
-            return cleanup(d);
+            return cleanup(d, 0);
         }
         if (d->fault || d->bridge->fault)
             return build_failure(d, d->fault ? d->fault : d->bridge->fault);
-        if (stop || d->retiring) {
+        if (stop || d->retiring || travel_exit || (travel && travel->state == TRAVEL_BLOCKED)) {
             d->retiring = c->teardown_needed = 1;
-            return cleanup(d);
+            return cleanup(d, travel);
         }
         valid = d->fn.validate_intrinsics(d->fn.user, c);
         if (valid < -1 || valid > 1) d->cleanup_discovered = 2;
@@ -305,6 +416,7 @@ static NLResult pump(NLController *d) {
             return build_failure(d, NL_CALLBACK_FAILED);
         d->view_exposed = 1; /* even a failed publication can be partial */
         r = commit_active(c);
+        if (!r && travel && travel->state == TRAVEL_PUBLISHED) clear_travel(travel, TRAVEL_NONE);
         return r ? build_failure(d, r) : NL_OK;
     }
     if (c->phase != NL_QUIESCENT) return fault(d, NL_REJECTED);
@@ -318,11 +430,12 @@ static NLResult pump(NLController *d) {
         return NL_OK;
     }
     if (d->fault) return NL_LATCHED;
-    if (!s->desired_active || !s->gameplay_ready || s->resource_barrier || s->team_death ||
+    if (!s->desired_active || !s->gameplay_ready || s->resource_barrier || s->team_death || travel_exit ||
         d->bridge->fault || observed(d, s->canonical_p1) != NL_LIVE ||
         s->canonical_p1.allocation != d->bridge->canonical_id ||
         (s->canonical_p1.object & 0x1fffffffu) !=
             (d->bridge->canonical_object & 0x1fffffffu)) return NL_OK;
+    if (travel && travel->state != TRAVEL_NONE && travel->state != TRAVEL_SAVED) return NL_OK;
     if (!d->fn.prepare_spawn(d->fn.user, d, c)) {
         if (empty(c)) c->phase = NL_QUIESCENT;
         return fault(d, NL_CALLBACK_FAILED);
@@ -331,14 +444,24 @@ static NLResult pump(NLController *d) {
         !c->generation || c->generation <= d->last_generation ||
         c->generation != c->current_generation || c->generation != d->bridge->generation ||
         !equal(c->canonical_p1, s->canonical_p1) || !c->canonical_p1_verified ||
-        !c->readiness || c->resource_barrier || c->user != d->bridge) {
+        !c->readiness || c->resource_barrier || c->user != d->bridge ||
+        (travel && travel->state == TRAVEL_SAVED &&
+         (c->fn.publish_actor != nl_bridge_publish_actor || !travel_p1_live(d)))) {
         if (empty(c)) c->phase = NL_QUIESCENT;
         return fault(d, NL_REJECTED);
     }
     d->last_generation = c->generation;
     d->retirement_ack = d->retiring = d->withdrawal_attempted = d->withdrawn = 0;
     d->view_exposed = d->cleanup_discovered = 0;
-    r = spawn_actor(c);
+    restoring = travel && travel->state == TRAVEL_SAVED;
+    if (restoring) {
+        NLTravelVitals vitals = travel->vitals;
+        /* Consume before the constructor or any potentially partial publication. */
+        travel->state = TRAVEL_BLOCKED;
+        travel->generation = c->generation;
+        travel->vitals.hp_bits = travel->vitals.grip_bits = 0;
+        r = nl_spawn_actor_with_publisher(c, publish_travel, &vitals);
+    } else r = spawn_actor(c);
     if (r) {
         if (c->phase == NL_BUILDING) return build_failure(d, r);
         return fault(d, r);
@@ -347,15 +470,30 @@ static NLResult pump(NLController *d) {
         r = spawn_visual(c, i);
         if (r) return build_failure(d, r);
     }
+    if (restoring) travel->state = TRAVEL_PUBLISHED;
     return NL_OK; /* intrinsics MUST wait for a later pump */
 }
-NLResult nl_controller_pump(NLController *d, const NLControllerInput *s) {
+static NLResult pump_input(NLController *d, const NLControllerInput *s,
+                           NLTravelState *travel, uint32_t episode) {
     NLResult r;
     if (!d || !d->initialized || !s || d->busy || d->ctx->busy) return NL_REJECTED;
-    if (s->completed_render < d->input.completed_render) return fault(d, NL_STALE);
+    if (s->completed_render < d->input.completed_render) {
+        invalidate_travel(travel);
+        return fault(d, NL_STALE);
+    }
     d->busy = 1;
     d->input = *s;
-    r = pump(d);
+    r = pump(d, travel, episode);
+    if (r) invalidate_travel(travel);
     d->busy = 0;
     return r;
+}
+
+NLResult nl_controller_pump(NLController *d, const NLControllerInput *s) {
+    return pump_input(d, s, 0, 0);
+}
+
+NLResult nl_controller_pump_travel(NLController *d, const NLControllerInput *s,
+                                   NLTravelState *travel, uint32_t episode) {
+    return travel ? pump_input(d, s, travel, episode) : NL_REJECTED;
 }

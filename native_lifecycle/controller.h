@@ -78,6 +78,25 @@ int nl_controller_adopt_active(NLController *controller, NLContext *ctx,
  * final-free and owner ack, prepare_spawn provisions the next fresh generation.
  * Constructor/metadata failures still require explicit recovery/reprepare. */
 NLResult nl_controller_pump(NLController *, const NLControllerInput *);
+typedef struct {
+    uint32_t episode, canonical_id, actor_id, generation, state;
+    NLTravelVitals vitals;
+} NLTravelState;
+/* Opt-in. Fields are controller-owned after zero-initialization. Use one state
+ * for this controller lifetime; do not copy, reset or skip the opt-in pump.
+ * A nonzero, increasing, nonwrapping episode identifies one positively verified
+ * non-death resource travel in the same campaign session. Supply it from the
+ * first ACTIVE barrier through the new ACTIVE commit, even if the barrier
+ * clears before deletion. A readiness-only withdrawal may precede that first
+ * barrier while the same actors are live and deletion has not begun. A newer
+ * barrier or temporary unready period can cancel an unexposed provisional
+ * build without ending the episode. A barrier may mask desired_active=0;
+ * report explicit disable even then by passing zero. Report death
+ * and P1 exit through the ordinary inputs, even during withdrawal/drain.
+ * Bad or revoked travel holds recreation; it does not hold retirement or
+ * synthesize death. Genuine death/exit resumes the ordinary policy. */
+NLResult nl_controller_pump_travel(NLController *, const NLControllerInput *,
+                                   NLTravelState *, uint32_t episode);
 /* Explicit authorization to reprepare after fault AND successful retirement
  * acknowledgement. Does not clear ctx errors or provision anything itself. */
 int nl_controller_reprepare(NLController *);

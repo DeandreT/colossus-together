@@ -126,6 +126,13 @@ uint32_t nl_bridge_acknowledge_retired_before(NLBridge *, uint32_t generation);
  * unknown, duplicate-ID, LIVE/MISMATCH and canonical identities. No memory I/O,
  * heap allocation or ID reuse; retained record order and last_id are unchanged. */
 int nl_bridge_acknowledge_retired_ids(NLBridge *, const NLObject *, uint32_t count);
+typedef struct { uint32_t hp_bits, grip_bits; } NLTravelVitals;
+/* At the serialized retirement boundary of a withdrawn ACTIVE actor or a
+ * successfully published, never view-exposed BUILDING actor. Caller proves
+ * which case applies. Out is unchanged on invalid evidence. */
+int nl_bridge_capture_travel_vitals(NLBridge *, NLContext *, NLTravelVitals *out);
+/* Same ordered publication as nl_bridge_publish_actor, with validated clamping. */
+int nl_bridge_publish_travel_actor(void *, NLContext *, const NLTravelVitals *);
 int nl_bridge_publish_actor(void *, NLContext *);
 int nl_bridge_unpublish_actor(void *, NLContext *);
 int nl_bridge_publish_view(void *, NLContext *);

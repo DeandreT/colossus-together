@@ -90,6 +90,9 @@ NLResult retire_failed_build(NLContext *);
 NLResult cancel_build(NLContext *);
 NLResult release_parent(NLContext *);
 NLResult spawn_actor(NLContext *);
+/* Optional synchronous publisher for a single spawn. Same lifetime and failure
+ * checks as spawn_actor; the override is never stored in the context. */
+NLResult nl_spawn_actor_with_publisher(NLContext *, int (*)(void *, NLContext *), void *);
 NLResult spawn_visual(NLContext *, uint32_t index);
 NLResult commit_active(NLContext *);
 #endif
