@@ -14,8 +14,8 @@ Only a selected serial's game settings and their named controller profiles are
 copied, even when copying shared settings is disabled. Select a CRC as well to
 prepare one exact revision, with the PCSX2 CRC-only filename as fallback. The
 private pause key is added to the effective map without replacing alternatives.
-Shared and game source INIs still reject repeated keys; inline SDL support is
-limited to single standard Pad1/Pad2 bindings.
+Main and selected game INIs accept ordered alternatives for supported
+Pad1/Pad2 digital and signed-axis bindings; other keys must be unique.
 This is a profile preparer, not a mod installer or launcher.
 """
 
@@ -60,12 +60,19 @@ def _resolve(value, root, allowed):
     return result
 
 
-def _ini(data):
+def _ini_text(data):
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeError as exc:
+        raise ProfileError(f"Invalid source INI: {exc}") from exc
+
+
+def _ini(text):
     config = configparser.ConfigParser(interpolation=None, strict=True)
     config.optionxform = str
     try:
-        config.read_string(data.decode("utf-8-sig"))
-    except (UnicodeError, configparser.Error) as exc:
+        config.read_string(text)
+    except configparser.Error as exc:
         raise ProfileError(f"Invalid source INI: {exc}") from exc
     if config.defaults():
         raise ProfileError("INI DEFAULT entries are unsupported")
@@ -81,10 +88,22 @@ def _set(config, section, key, value):
     config.set(section, key, value)
 
 
-def _dump(config):
+def _dump(config, alternatives=None):
     stream = io.StringIO()
     config.write(stream, space_around_delimiters=True)
-    return stream.getvalue().encode("utf-8")
+    text = stream.getvalue()
+    if not alternatives:
+        return text.encode("utf-8")
+    lines = list(io.StringIO(text))
+    section = ""
+    for index, line in enumerate(lines):
+        if line.startswith("["):
+            section = line[1:-2]
+        else:
+            key, _, _ = line.partition(" = ")
+            if values := alternatives.get((section, key)):
+                lines[index] += "".join(f"{key} = {value}\n" for value in values)
+    return "".join(lines).encode("utf-8")
 
 
 def _hash(data):
@@ -118,6 +137,75 @@ _PROFILE_BINDING = re.compile(
 _PAUSE_KEY = "Keyboard/Pause"
 _TOGGLE_PAUSE = ("hotkeys", "togglepause")
 _ACCOUNT_INI = "secrets.ini"
+
+
+def _keyboard_binding(value):
+    return all(re.fullmatch(_KEYBOARD, part.strip()) for part in value.split("&"))
+
+
+def _inline_ini(data):
+    """Keep strict scalar parsing; temporarily mark only extra pad assignments."""
+    text = _ini_text(data)
+    if "\x00" in text:
+        raise ProfileError("Invalid source INI: NUL character")
+    lines = list(io.StringIO(text))
+    section = ""
+    seen, markers = set(), {}
+    for index, line in enumerate(lines):
+        header = configparser.ConfigParser.SECTCRE.match(line.strip())
+        if header:
+            section = _ini_name(header["header"].strip(" \t"))
+            continue
+        left, separator, right = line.partition("=")
+        key = _ini_name(left.strip(" \t"))
+        if (
+            not separator
+            or section not in ("pad1", "pad2")
+            or not _PAD_BINDING.fullmatch(key)
+        ):
+            continue
+        slot = (section, key)
+        if slot in seen:
+            # An input key cannot contain the marker. ConfigParser still
+            # decides whether this physical line is an option or continuation.
+            marker = f"{key}\x00{index}"
+            markers[marker] = slot
+            indent = left[: len(left) - len(left.lstrip(" \t"))]
+            lines[index] = f"{indent}{marker}={right}"
+        seen.add(slot)
+
+    config = _ini("".join(lines))
+    originals, alternatives = {}, {}
+    for header in config.sections():
+        section = _ini_name(header.strip(" \t"))
+        for key, value in config.items(header):
+            slot = (section, _ini_name(key))
+            if key in markers:
+                target = markers.pop(key)
+                if target[0] != section or target not in originals:
+                    raise ProfileError("Ambiguous inline pad binding list")
+                location, first = originals[target]
+                for binding in (first, value):
+                    if binding and (
+                        not binding.isprintable()
+                        or not (
+                            _INLINE_SDL.fullmatch(binding) or _keyboard_binding(binding)
+                        )
+                    ):
+                        raise ProfileError(
+                            f"Unsupported inline pad binding: {section}/{target[1]}"
+                        )
+                alternatives.setdefault(location, []).append(value)
+                config.remove_option(header, key)
+            elif slot in originals:
+                raise ProfileError(
+                    f"Ambiguous INI setting (Repeated key): {section}/{key}"
+                )
+            else:
+                originals[slot] = ((header, key), value)
+    if markers:
+        raise ProfileError("Ambiguous inline pad binding list")
+    return config, alternatives
 
 
 def _game_input_profile(game):
@@ -162,9 +250,7 @@ def _game_input_profile(game):
                 if pad_motor:
                     if _INLINE_SDL_MOTOR.fullmatch(value):
                         continue
-                elif all(
-                    re.fullmatch(_KEYBOARD, part.strip()) for part in value.split("&")
-                ):
+                elif _keyboard_binding(value):
                     continue
                 if (
                     pad_binding
@@ -251,7 +337,7 @@ def _validate_input_profile(data, filename):
     return entries
 
 
-def _pause_entries(config, filename):
+def _pause_entries(config, filename, alternatives):
     """Index bindings in a normalized main or game INI before adding alternatives."""
     entries = {}
     for header in config.sections():
@@ -270,7 +356,9 @@ def _pause_entries(config, filename):
                 raise ProfileError(
                     f"Ambiguous INI setting for pause-key lookup: {filename}: {header}/{key}"
                 )
-            entries.setdefault((section, _ini_name(key)), []).append(value)
+            entries.setdefault((section, _ini_name(key)), []).extend(
+                (value, *alternatives.get((header, key), ()))
+            )
     return entries
 
 
@@ -474,8 +562,10 @@ def prepare_profile(
         files[name] = data
 
     source_config = read(root / "inis" / "PCSX2.ini")
-    original = _ini(source_config)
-    config = _ini(source_config) if copy_source_settings else _ini(b"")
+    original, _ = _inline_ini(source_config)
+    config, base_alternatives = (
+        _inline_ini(source_config) if copy_source_settings else (_ini(""), {})
+    )
     canonical = {
         "bios": "bios",
         "memorycards": "memcards",
@@ -600,7 +690,7 @@ def prepare_profile(
             }
             if key.casefold() in overrides:
                 config.set(section, key, overrides[key.casefold()])
-    add(Path("inis") / "PCSX2.ini", _dump(config))
+    add(Path("inis") / "PCSX2.ini", _dump(config, base_alternatives))
     if copy_source_settings:
         for entry in sorted((root / "inis").iterdir()):
             # PCSX2's account settings are unnecessary for the private profile.
@@ -612,7 +702,7 @@ def prepare_profile(
                 and entry.is_file()
                 and entry.suffix.lower() == ".ini"
             ):
-                extra = _ini(read(entry))
+                extra = _ini(_ini_text(read(entry)))
                 if extra.has_section("Folders"):
                     for key, value in list(extra.items("Folders")):
                         if not re.fullmatch(r"[A-Za-z0-9_-]+", key):
@@ -634,7 +724,7 @@ def prepare_profile(
                         if key.casefold() in controls:
                             extra.set(section, key, controls[key.casefold()])
                 add(Path("inis") / entry.name, _dump(extra))
-    base_entries = _pause_entries(config, "PCSX2.ini")
+    base_entries = _pause_entries(config, "PCSX2.ini", base_alternatives)
     selected_games = []
     profiles = {}
     if selected_serial:
@@ -643,7 +733,7 @@ def prepare_profile(
         for entry, active in _selected_game_files(
             game_dir, selected_serial, selected_crc
         ):
-            game = _ini(read(entry))
+            game, alternatives = _inline_ini(read(entry))
             filename = _game_input_profile(game)
             if filename is not None and filename not in profiles:
                 data = read(input_dir / filename)
@@ -651,9 +741,9 @@ def prepare_profile(
 
             path = Path("gamesettings") / entry.name
             if active:
-                selected_games.append((path, game, filename))
+                selected_games.append((path, game, alternatives, filename))
             else:
-                add(path, _dump(game))
+                add(path, _dump(game, alternatives))
 
     if not selected_games:
         _check_pause_binding(
@@ -665,9 +755,9 @@ def prepare_profile(
             pad_layers=(base_entries,),
         )
     extend_profiles = set()
-    for path, game, filename in selected_games:
+    for path, game, alternatives, filename in selected_games:
         # GetStringList takes the first layer with entries, even a single "".
-        game_entries = _pause_entries(game, path.name)
+        game_entries = _pause_entries(game, path.name, alternatives)
         layered = base_entries | game_entries
         named = profiles[filename][1] if filename is not None else None
         use_profile_hotkeys = named is not None and _uses_profile_hotkeys(
@@ -682,7 +772,7 @@ def prepare_profile(
             path.name,
             pad_layers=(game_entries, named or {}, base_entries),
         )
-        data = _dump(game)
+        data = _dump(game, alternatives)
         if add_pause:
             if use_profile_hotkeys:
                 extend_profiles.add(filename)

@@ -131,11 +131,18 @@ copy and does not validate a specific target CRC.
 For PCSX2 v2.8.2, it reserves standalone `Keyboard/Pause` for `TogglePause`
 for matching selected game configurations, or for the main INI if none applies.
 An enabled named profile owns the hotkey map; otherwise game bindings take
-precedence per key over the main INI. The helper adds one alternative to the
-private copy when needed, preserving existing alternatives. Conflicting
-hotkeys and registered pad bindings fail before writing; disconnected pads
-and disabled multitap slots are ignored. This check does not cover a later
-launch with a different CRC.
+precedence per key over the main INI. A loaded named profile owns pad bindings
+even when it does not supply the hotkeys. Without one, a game binding replaces
+the main list for that key; an explicit blank also replaces it.
+
+Main and selected-game INIs can repeat supported Pad1/Pad2 control assignments.
+Each value is validated on its own and emitted in list order, including standard
+SDL button and signed-axis values. Repeats do not extend the inline value syntax
+or apply to motors, hotkeys, paths, or other setting keys. The helper adds one
+Pause alternative to the private copy when needed. Pause conflicts on any
+effective alternative of a registered pad or hotkey fail before writing;
+disconnected pads and disabled multitap slots are ignored. This check does not
+cover a later launch with a different CRC.
 
 For hardware-rendering tests without taking over the desktop, use an explicitly
 headless compositor and its own Xwayland display. An Xvfb display alone may not

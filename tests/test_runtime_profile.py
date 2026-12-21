@@ -470,7 +470,7 @@ def test_selected_game_preserves_inline_sdl_motors(
     [
         ("[Pad1]\nCross = SDL-0/NotAButton\n", "binding"),
         ("[Pad1]\nCross = SDL-0/FaceSouth & SDL-1/FaceSouth\n", "binding"),
-        ("[Pad1]\nCross = SDL-0/FaceSouth\nCross = Keyboard/K\n", "Invalid source INI"),
+        ("[Pad3]\nCross = Keyboard/J\nCross = Keyboard/K\n", "Invalid source INI"),
         ("[Pad1]\nType = SDL-0/FaceSouth\n", "paths"),
         ("[Pad1]\nCross = SDL-1/LargeMotor\n", "binding"),
         ("[Pad3]\nLargeMotor = SDL-1/LargeMotor\n", "paths"),
@@ -496,15 +496,161 @@ def test_selected_game_sdl_allowance_is_narrow(source, tmp_path, settings, error
     assert not destination.exists()
 
 
-def test_shared_ini_still_rejects_repeated_binding_keys(source, tmp_path):
-    ini = source / "inis/PCSX2.ini"
-    ini.write_text(
-        ini.read_text().replace(
-            "Cross = Keyboard/K", "Cross = SDL-0/FaceSouth\nCross = Keyboard/K"
-        )
+@pytest.mark.parametrize("layer", ["main", "game"])
+@pytest.mark.parametrize("pad", [1, 2])
+def test_inline_pad_alternatives_keep_order_and_manifest(source, tmp_path, layer, pad):
+    serial, crc = "TEST-00001", "AAAAAAAA"
+    game_name = f"{serial}_{crc}.ini"
+    main = source / "inis/PCSX2.ini"
+    game = source / "gamesettings" / game_name
+    (game.parent / f"{crc}.ini").write_text("[Folders]\nBios = unapproved\n")
+    (game.parent / f"{serial}_BBBBBBBB.ini").write_text(
+        "[Folders]\nBios = unapproved\n"
     )
+    settings = (
+        f"[pAd{pad}]\nType = DualShock2\n"
+        "Cross = SDL-0/FaceSouth\nLLeft = SDL-0/-LeftX\n"
+        "cross = SDL-1/FaceEast\nlLEFT = SDL-1/+LeftX\n"
+        "Cross = Keyboard/K\n"
+    )
+    if layer == "main":
+        main.write_text(
+            main.read_text().replace("[Pad1]\nCross = Keyboard/K\n", "") + settings
+        )
+        game.write_text("[Hotkeys]\nTogglePause = Keyboard/F8\n")
+    else:
+        game.write_text(settings + "[Hotkeys]\nTogglePause = Keyboard/F8\n")
+    before = snapshot(source)
     destination = tmp_path / "private"
-    with pytest.raises(ProfileError, match="Invalid source INI"):
+    options = {"selected_serial": serial, "selected_crc": crc.lower()}
+    predicted = prepare_profile(source, destination, dry_run=True, **options)
+    assert not destination.exists()
+    assert prepare_profile(source, destination, **options) == predicted
+    assert prepare_profile(source, destination, **options) == predicted
+    assert snapshot(source) == before
+    assert predicted["selected_crc"] == crc
+    assert str(game) in predicted["sources"]
+    assert str(game.parent / f"{crc}.ini") not in predicted["sources"]
+    relative = (
+        f"PCSX2/{'inis/PCSX2.ini' if layer == 'main' else f'gamesettings/{game_name}'}"
+    )
+    data = (destination / relative).read_bytes()
+    assert hashlib.sha256(data).hexdigest() == predicted["files"][relative]
+    assert [
+        line.split("=", 1)[1].strip()
+        for line in data.decode().splitlines()
+        if line.startswith("Cross = ")
+    ][-3:] == ["SDL-0/FaceSouth", "SDL-1/FaceEast", "Keyboard/K"]
+    assert [
+        line.split("=", 1)[1].strip()
+        for line in data.decode().splitlines()
+        if line.startswith("LLeft = ")
+    ] == ["SDL-0/-LeftX", "SDL-1/+LeftX"]
+    assert pause_bindings(
+        (destination / "PCSX2/gamesettings" / game_name).read_bytes()
+    ) == [
+        "Keyboard/F8",
+        "Keyboard/Pause",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("layer", "game_override", "named_bindings", "conflict"),
+    [
+        ("main", None, None, True),
+        ("main", "", None, False),
+        ("main", "SDL-1/FaceEast", None, False),
+        ("game", None, None, True),
+        ("game", None, "Cross = SDL-0/FaceSouth\nCross = Keyboard/F9\n", False),
+        ("main", None, "Cross = SDL-0/FaceSouth\nCross = Keyboard/Pause\n", True),
+    ],
+)
+@pytest.mark.parametrize("enabled", [True, False])
+def test_pause_uses_effective_pad_alternatives(
+    source, tmp_path, layer, game_override, named_bindings, conflict, enabled
+):
+    main = source / "inis/PCSX2.ini"
+    game = source / "gamesettings/TEST-00001_AAAAAAAA.ini"
+    alternatives = "Cross = SDL-0/FaceSouth\nCross = Keyboard/Pause\n"
+    pad = "[Pad2]\n"
+    game_text = pad + f"Type = {'DualShock2' if enabled else 'None'}\n"
+    if layer == "main":
+        main.write_text(main.read_text() + pad + alternatives)
+    else:
+        game_text += alternatives
+    if game_override is not None:
+        game_text += f"Cross = {game_override}\n"
+    if named_bindings is not None:
+        game_text += "[EmuCore]\nInputProfileName = Selected\n"
+        profile = source / "inputprofiles/Selected.ini"
+        profile.parent.mkdir()
+        profile.write_text(pad + named_bindings)
+    game.write_text(game_text)
+    destination = tmp_path / "private"
+    options = {"selected_serial": "TEST-00001", "selected_crc": "AAAAAAAA"}
+    if conflict and enabled:
+        with pytest.raises(
+            ProfileError, match="Keyboard/Pause conflicts with pad2/cross"
+        ):
+            prepare_profile(source, destination, **options)
+        assert not destination.exists()
+    else:
+        prepare_profile(source, destination, **options)
+        copied = (
+            destination / "PCSX2/inis/PCSX2.ini"
+            if layer == "main"
+            else destination / "PCSX2/gamesettings" / game.name
+        )
+        assert alternatives in copied.read_text()
+        if game_override == "":
+            assert (
+                "\nCross = \n"
+                in (destination / "PCSX2/gamesettings" / game.name).read_text()
+            )
+
+
+@pytest.mark.parametrize("layer", ["main", "game"])
+@pytest.mark.parametrize(
+    "settings",
+    [
+        "[Pad2]\nType = None\ntype = DualShock2\n",
+        "[Pad2]\nLargeMotor = SDL-1/LargeMotor\nLargeMotor = SDL-1/Haptic\n",
+        "[Pad2]\nSmallMotor = SDL-1/SmallMotor\nsmallmotor =\n",
+        "[Pad2]\nPath = first\npath = second\n",
+        "[PaD2]\nUnrelated = first\n[pad2]\nunrelated = second\n",
+        "[Pad3]\nCross = Keyboard/J\nCross = Keyboard/K\n",
+        "[Other]\nCross = SDL-0/FaceSouth\nCross = SDL-1/FaceEast\n",
+        "[Pad2]\nCross = SDL-0/FaceSouth\nCross = SDL-1/FullLeftX\n",
+        "[Pad2]\nCross = SDL-0/FaceSouth & SDL-1/FaceEast\nCross = Keyboard/K\n",
+        "[Pad2]\nCross = ../../path\nCross = SDL-1/FaceEast\n",
+        "[Pad2]\nCross = SDL-0/FaceSouth\n  Cross = SDL-1/FaceEast\n",
+        "[Pad2]\nCross = SDL-0/FaceSouth\nCross = Keyboard/J &\n  Keyboard/K\n",
+    ],
+)
+def test_inline_alternatives_reject_out_of_policy_before_writing(
+    source, tmp_path, layer, settings
+):
+    main = source / "inis/PCSX2.ini"
+    game = source / "gamesettings/TEST-00001_AAAAAAAA.ini"
+    if layer == "main":
+        main.write_text(main.read_text() + settings)
+    else:
+        game.write_text(settings)
+    before = snapshot(source)
+    destination = tmp_path / "not-created/private"
+    with pytest.raises(ProfileError):
+        prepare_profile(
+            source, destination, selected_serial="TEST-00001", selected_crc="AAAAAAAA"
+        )
+    assert not destination.parent.exists()
+    assert snapshot(source) == before
+
+
+def test_inline_alternatives_do_not_allow_repeated_main_folder(source, tmp_path):
+    ini = source / "inis/PCSX2.ini"
+    ini.write_text(ini.read_text().replace("Bios = bios", "Bios = bios\nbios = bios"))
+    destination = tmp_path / "private"
+    with pytest.raises(ProfileError, match="Repeated key"):
         prepare_profile(source, destination)
     assert not destination.exists()
 
