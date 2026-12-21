@@ -1,6 +1,6 @@
 #include "bridge.h"
 
-enum { S_SIZE = 24, BANK_SIZE = 32, C_SIZE = 32, H_SIZE = 32, V_SIZE = 0x1d0 };
+enum { S_SIZE = 24, BANK_SIZE = 32, C_SIZE = 32, H_SIZE = 32, V_SIZE = 0x1d4 };
 static uint32_t physical(NLAddress a) { return a & 0x1fffffffu; }
 static int same(NLAddress a, NLAddress b) { return physical(a) == physical(b); }
 static int read32(NLBridge *b, NLAddress a, uint32_t *v) {
