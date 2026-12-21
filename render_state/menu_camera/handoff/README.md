@@ -61,8 +61,32 @@ acknowledgement. The caller
 must prove that acknowledgement before submitting the next frame. Resource
 release remains governed separately by GPU and CPU ownership.
 
+## Retained copy geometry
+
+Freeze a `CopySurface` with the finalized submission. Its layout ID must
+identify immutable geometry and format from reservation through the copy;
+assign a different ID if the geometry changes. Use `copy_layout_plan` after
+`mch_begin_copy` issues the exact lease, or from the ordinary finish caller's
+copy callback. It reads the retained submission and lease, independent of
+the new build or current lifecycle publication.
+
+For split CT32, each rectangle starts at its own source's local origin.
+The sources occupy consecutive page ranges in upper/lower order. Both
+rectangles target a disjoint destination surface, with the lower rectangle
+placed at half the frame height. The plan only calculates rectangles and
+does not start a copy. Fullscreen and attested fade-only are separate
+outcomes; neither produces split geometry or authorizes a fallback.
+
+The caller must establish independent GPU completion, retain the submitted
+contents and source backing through the last read, and verify ownership and
+availability of the destination. The helper cannot detect changes to backing
+or geometry hidden behind unchanged identities, or establish rendering, copy
+completion or ownership. Rejection leaves output untouched.
+
 ## Tests
 
 The host tests drive the menu-camera decision with synthetic proof objects.
 They cover pause transitions, source reuse and reservation after an identity
-change, but do not establish native GPU completion or source retention.
+change. Copy rectangles and bounds are compared against the repository's
+split display copy packet builder. These checks do not establish native GPU
+completion or source retention.

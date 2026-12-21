@@ -3,9 +3,12 @@
 #endif
 
 #include "menu_finish.h"
+#include "copy_layout.h"
 
 #include <assert.h>
+#include <inttypes.h>
 #include <stdio.h>
+#include <string.h>
 #if defined(__linux__)
 #include <sys/mman.h>
 #endif
@@ -469,8 +472,200 @@ static void refused_handoffs(void)
     expect_next_held(&f, &calls);
 }
 
-int main(void)
+static CopySurface next_surface, frozen;
+static CopySplitPlan observed;
+static CopyRoute route;
+static int check_metadata;
+static uint64_t last_layout_id = 1000;
+
+static void rejected(const MchState *handoff, const MchSourceLease *lease, const CopySurface *surface)
 {
+    CopySplitPlan plan, before;
+    memset(&plan, 0xa5, sizeof plan);
+    memcpy(&before, &plan, sizeof before);
+    assert(copy_layout_plan(handoff, lease, surface, &plan) == COPY_ROUTE_REJECTED);
+    assert(memcmp(&plan, &before, sizeof plan) == 0);
+}
+
+static void mismatches(const MchState *handoff, const MchSourceLease *lease)
+{
+    CopySurface bad = frozen;
+    bad.source_page[0] = frozen.source_page[1];
+    bad.source_page[1] = frozen.source_page[0];
+    rejected(handoff, lease, &bad);
+    bad = frozen;
+    ++bad.source_page[1];
+    rejected(handoff, lease, &bad);
+    bad = frozen;
+    ++bad.submitted.identity_gen;
+    rejected(handoff, lease, &bad);
+    bad = frozen;
+    ++bad.submitted.frame_id;
+    rejected(handoff, lease, &bad);
+    bad = frozen;
+    ++bad.submitted.copy.layout_id;
+    rejected(handoff, lease, &bad);
+    bad = frozen;
+    bad.submitted.build = MCH_BUILD_FULLSCREEN;
+    rejected(handoff, lease, &bad);
+    bad = frozen;
+    bad.layout = COPY_LAYOUT_UNKNOWN;
+    rejected(handoff, lease, &bad);
+    bad.layout = COPY_LAYOUT_SEPARATE;
+    rejected(handoff, lease, &bad);
+
+    MchSourceLease stale = *lease;
+    --stale.lease_id;
+    rejected(handoff, &stale, &frozen);
+    stale = *lease;
+    --stale.submission_id;
+    rejected(handoff, &stale, &frozen);
+    stale = *lease;
+    ++stale.copy.source_id;
+    rejected(handoff, &stale, &frozen);
+    stale = *lease;
+    ++stale.copy.source_generation; /* Same pages, recycled backing. */
+    rejected(handoff, &stale, &frozen);
+    stale = *lease;
+    stale.copy.mode = MCD_MODE_FULLSCREEN;
+    rejected(handoff, &stale, &frozen);
+}
+
+static int copy_binding(void *user, const LateHudFrame *frame, MchBuildMode build,
+                        MchSubmission *candidate)
+{
+    if (binding(user, frame, build, candidate) != 1) return 0;
+    /* Bind the geometry before reservation, not when acknowledging a submit. */
+    if (build == MCH_BUILD_SPLIT) candidate->copy.layout_id = ++last_layout_id;
+    return 1;
+}
+
+static MchSubmitResult seal(void *user, const MchSubmission *candidate, MchSubmission *actual)
+{
+    const MchSubmitResult result = submit(user, candidate, actual);
+    if (result == MCH_SUBMITTED) {
+        frozen = next_surface;
+        frozen.submitted = *actual;
+        if (actual->build != MCH_BUILD_SPLIT) frozen.layout = COPY_LAYOUT_SEPARATE;
+    }
+    return result;
+}
+
+static uint32_t plan_copy(void *user, const MchSubmission *prior, const MchSourceLease *lease)
+{
+    Fixture *f = user;
+    CopySplitPlan before;
+    memset(&observed, 0x5a, sizeof observed);
+    memcpy(&before, &observed, sizeof before);
+    assert(prior->submission_id == frozen.submitted.submission_id);
+    if (check_metadata) {
+        if (prior->build == MCH_BUILD_SPLIT) {
+            mismatches(&f->state.handoff, lease);
+        } else {
+            CopySurface bad = frozen;
+            bad.layout = COPY_LAYOUT_SPLIT_CT32;
+            rejected(&f->state.handoff, lease, &bad);
+        }
+    }
+    route = copy_layout_plan(&f->state.handoff, lease, &frozen, &observed);
+    if (route != COPY_ROUTE_SPLIT) assert(memcmp(&observed, &before, sizeof before) == 0);
+    if (route == COPY_ROUTE_REJECTED) return 0;
+    return copy(user, prior, lease);
+}
+
+static MenuFinishCallbacks setup_copy(Fixture *f)
+{
+    MenuFinishCallbacks calls = setup(f);
+    calls.submission = copy_binding;
+    calls.submit = seal;
+    calls.copy = plan_copy;
+    route = COPY_ROUTE_REJECTED;
+    return calls;
+}
+
+static CopySurface geometry(uint32_t width, uint32_t height, uint32_t p1, uint32_t p2, uint32_t dst)
+{
+    return (CopySurface){.layout = COPY_LAYOUT_SPLIT_CT32, .width = width, .height = height,
+                         .source_page = {p1, p2}, .destination_page = dst};
+}
+
+static void transitions(void)
+{
+    Fixture f;
+    const MenuFinishCallbacks calls = setup_copy(&f);
+    next_surface = geometry(512, 448, 224, 280, 0);
+    check_metadata = 1;
+    assert(run(&f, &calls, 1, 0) == MENU_FINISH_OK);
+    TRACE(&f, SPLIT_EVENTS, LATE, SUBMIT);
+    const uint64_t layout_512 = frozen.submitted.copy.layout_id;
+    const MchSourceLease unissued = {101, 701, frozen.submitted.copy};
+    rejected(&f.state.handoff, &unissued, &frozen);
+
+    next_surface = geometry(640, 448, 320, 390, 0);
+    f.evidence.pause_flags = 1;
+    assert(run(&f, &calls, 2, 0) == MENU_FINISH_OK);
+    TRACE(&f, SHADOW_DRAIN, RESTORE, DRAW_FULL, LATE, OUTER, PROOF, COPY, SUBMIT);
+    assert(route == COPY_ROUTE_SPLIT);
+    assert(observed.view[0].source_page == 224 && observed.view[1].source_page == 280);
+    assert(observed.view[0].destination_page == 0 && observed.view[1].destination_page == 0);
+    assert(observed.view[0].destination_y == 0 && observed.view[1].destination_y == 224);
+    assert(observed.view[1].width == 512 && observed.view[1].height == 224);
+    rejected(&f.state.handoff, &unissued, &frozen); /* Old issue is no longer live. */
+
+    f.evidence.pause_flags = 0;
+    ++f.evidence.identity_gen;
+    assert(run(&f, &calls, 3, 0) == MENU_FINISH_OK && route == COPY_ROUTE_FULLSCREEN);
+    TRACE(&f, SPLIT_EVENTS, LATE, PROOF, COPY, SUBMIT);
+    assert(frozen.submitted.copy.layout_id != layout_512);
+    assert(f.state.handoff.record.copy.layout_id == frozen.submitted.copy.layout_id);
+    assert(run(&f, &calls, 4, 1) == MENU_FINISH_OK && route == COPY_ROUTE_SPLIT);
+    TRACE(&f, LATE, OUTER, PROOF, COPY, SUBMIT);
+    assert(observed.view[1].source_page == 390 && observed.view[1].width == 640);
+    assert(run(&f, &calls, 5, 0) == MENU_FINISH_OK && route == COPY_ROUTE_FADE_ONLY);
+    TRACE(&f, SPLIT_EVENTS, LATE, PROOF, COPY, SUBMIT);
+
+    check_metadata = 0;
+    f.fault = STALE_LEASE;
+    route = COPY_ROUTE_FADE_ONLY;
+    assert(run(&f, &calls, 6, 1) == MENU_FINISH_COPY_FAILED);
+    TRACE(&f, LATE, OUTER, PROOF);
+    assert(route == COPY_ROUTE_FADE_ONLY); /* Handoff stopped before planner dispatch. */
+}
+
+static void oracle_cases(void)
+{
+    uint32_t width, height, p1, p2, dst;
+    int fields;
+    while ((fields = scanf("%" SCNu32 " %" SCNu32 " %" SCNu32 " %" SCNu32 " %" SCNu32,
+                           &width, &height, &p1, &p2, &dst)) == 5) {
+        Fixture f;
+        const MenuFinishCallbacks calls = setup_copy(&f);
+        next_surface = geometry(width, height, p1, p2, dst);
+        assert(run(&f, &calls, 1, 0) == MENU_FINISH_OK);
+        TRACE(&f, SPLIT_EVENTS, LATE, SUBMIT);
+        const MenuFinishStatus status = run(&f, &calls, 2, 1);
+        if (route == COPY_ROUTE_REJECTED) {
+            assert(status == MENU_FINISH_COPY_FAILED);
+            TRACE(&f, LATE, OUTER, PROOF);
+            puts("reject");
+        } else {
+            assert(status == MENU_FINISH_OK && route == COPY_ROUTE_SPLIT);
+            TRACE(&f, LATE, OUTER, PROOF, COPY, SUBMIT);
+            printf("split");
+            for (unsigned index = 0; index < 2; ++index) {
+                const CopyRectangle *r = &observed.view[index];
+                printf(" %" PRIu32 " %" PRIu32 " %" PRIu32 " %" PRIu32 " %" PRIu32,
+                       r->source_page, r->destination_page, r->destination_y, r->width, r->height);
+            }
+            puts("");
+        }
+    }
+    assert(fields == EOF && feof(stdin));
+}
+
+int main(int argc, char **argv)
+{
+    assert(argc == 1 || (argc == 2 && strcmp(argv[1], "--oracle") == 0));
 #if defined(__linux__) && (defined(MAP_32BIT) || UINTPTR_MAX <= UINT32_MAX)
     int flags = MAP_PRIVATE | MAP_ANONYMOUS;
 #ifdef MAP_32BIT
@@ -488,13 +683,17 @@ int main(void)
         return 77;
     }
     dc = storage;
-    ordinary();
-    restoration();
-    refused_finishes();
-    view_closure();
-    refused_handoffs();
+    if (argc == 2) {
+        oracle_cases();
+    } else {
+        ordinary();
+        restoration();
+        refused_finishes();
+        view_closure();
+        refused_handoffs();
+        transitions();
+    }
     if (munmap(storage, bytes) != 0) return 1;
-    puts("menu finish: normal ordering, view closure, terminal holds and handoff evidence passed");
     return 0;
 #else
     /* Keep the test translation unit buildable when there is no low mapping. */
@@ -503,6 +702,8 @@ int main(void)
     (void)refused_finishes;
     (void)view_closure;
     (void)refused_handoffs;
+    (void)transitions;
+    (void)oracle_cases;
     fputs("unsupported test host: requires 32-bit Linux or Linux with MAP_32BIT\n", stderr);
     return 77;
 #endif
