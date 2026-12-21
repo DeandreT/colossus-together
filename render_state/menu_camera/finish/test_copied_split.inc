@@ -1,12 +1,13 @@
 #include "copied_split.h"
+#include "test_split_blend_packet.inc"
 
 typedef struct {
     HistoryFixture history;
     CopySurface frozen;
     CopiedSplit candidate;
     CsCompleted shown;
-    unsigned want, selections, draws;
-    int read_rights;
+    unsigned want, selections, draws, destination_page;
+    int read_rights, protect_hud;
 } CopiedFixture;
 
 static uint32_t sampled_early_copy(void *user, const MchSubmission *prior, const MchSourceLease *lease,
@@ -16,7 +17,8 @@ static uint32_t sampled_early_copy(void *user, const MchSubmission *prior, const
     HistoryFixture *h = &t->history;
     const uint32_t done = early_present(user, prior, lease, window);
     t->shown = (CsCompleted){{prior->submission_id, lease->lease_id, window->window_id},
-        {window->binding_id, window->incarnation, 1000u + prior->submission_id, 1, 0, 512, 448, 512}, done};
+        {window->binding_id, window->incarnation, 1000u + prior->submission_id, 1, t->destination_page, 512, 448, 512},
+        done};
     if (done && prior->build == MCH_BUILD_SPLIT) {
         CsCompleted bad = t->shown;
         --bad.copy.submission_id; /* Stale producer, even if destination is unchanged. */
@@ -86,10 +88,12 @@ static int sampled_draw(void *user, const LateHudFrame *frame, uint32_t base,
                              t->read_rights ? CS_READ_READY : CS_READ_READY & ~CS_RETAINED};
     const CsFootprint edge = {511, view ? 224u : 223u, 512, view ? 225u : 224u};
     const CsFootprint seam = {511, 223, 512, 225};
+    blend_cases_in_draw(&t->candidate, &h->history, frame, out, previous, &live,
+                        t->destination_page, (t->want & (1u << view)) != 0, t->protect_hud);
     if (t->want & (1u << view)) {
         CsRegion result;
         assert(copied_split_view(&t->candidate, &h->history, frame, out, previous, &live, &edge, &result));
-        assert(result.page == 0 && result.pitch == 512 && result.width == 512 && result.height == 224 &&
+        assert(result.page == t->destination_page && result.pitch == 512 && result.width == 512 && result.height == 224 &&
                result.origin_y == 224u * view && result.local.x0 == 511 && result.local.x1 == 512 &&
                result.local.y0 == edge.y0 - result.origin_y && result.local.y1 == edge.y1 - result.origin_y);
         reject_copied_view(t, frame, out, previous, &live, &seam);
@@ -122,14 +126,25 @@ static int sampled_drain(void *user, const LateHudView *view)
 
 static void copied_split_cases(void)
 {
-    for (int unknown = 0; unknown <= 1; ++unknown) {
+    for (unsigned run = 0; run < 4; ++run) {
+        const int unknown = run == 1;
         CopiedFixture t = {0};
+        t.destination_page = run >= 2 ? 161u : 0u;
+        t.protect_hud = run == 3; /* Independently controlled final overlay set in this fixture. */
+        const unsigned source_page = t.destination_page + 224u;
         HistoryFixture *h = &t.history;
         history_setup(h, 0);
         EarlyFixture *e = &h->bank.prior;
         Fixture *f = &e->finish;
+        HudCallbacks observed_hud = hud;
+        if (t.protect_hud) {
+            memset(blend_prior_hud, 0, sizeof blend_prior_hud);
+            f->words[0x14 / 4] = 512;
+            observed_hud.reg = blend_observe_hud;
+            e->calls.hud = &observed_hud;
+        }
         e->calls.draw_view = sampled_draw;
-        for (unsigned frame = 1; frame <= 8; ++frame) {
+        for (unsigned frame = 1; frame <= (run >= 2 ? 2u : 8u); ++frame) {
             f->used = h->stages = e->copies = 0;
             f->evidence.frame_id = frame;
             f->evidence.pause_flags = frame == 5;
@@ -167,7 +182,8 @@ static void copied_split_cases(void)
             assert(vh_slots_next(&h->history, frame, MENU_SLOT_SUBMIT) == MENU_FINISH_OK);
             assert(h->dispatches == dispatches + 1 && e->copies == (unsigned)early);
             if (f->submitted.build == MCH_BUILD_SPLIT)
-                t.frozen = (CopySurface){f->submitted, COPY_LAYOUT_SPLIT_CT32, 512, 448, {224, 280}, 0};
+                t.frozen = (CopySurface){f->submitted, COPY_LAYOUT_SPLIT_CT32, 512, 448,
+                                         {source_page, source_page + 56}, t.destination_page};
         }
     }
 }

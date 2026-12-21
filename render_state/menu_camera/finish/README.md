@@ -129,6 +129,59 @@ acknowledgment nor CPU history confers these rights. This helper only
 returns numeric coordinates and never reads the image or acquires or
 releases storage.
 
+#### Optional fixed split-history blend packet
+
+The optional blend packet requires a consumer that owns this operation.
+Inside the actual `draw_view`, after `vh_begin_view` and before staging the
+view, the builder needs the exact previous-slot result and fresh
+`CsReadProof`. The clean builder checks the whole view's footprint through
+`copied_split_view`; a cached region cannot stand in for that check.
+
+Independently observe the active LOCAL context-1 target for the same
+frame, view and DC. Supply both 56-page color spans (CT32 512×224,
+pitch 512) and both distinct 56-page masked Z32 spans. All four targets
+must be mutually disjoint, fit within GS memory, and avoid the entire
+112-page preceding image. Separately attest the exact 56-page backing
+of the active preceding half. Texture visibility includes the ordered
+cache operation after the exact copy; retain the backing through the
+last queued read. The binding, scene continuity, actual contents and
+overlay compatibility must remain verified.
+
+On success, the clean builder writes 29 little-endian GIF quadwords to
+`out` for normal submission, with no DMA tag. The current color target
+already contains the current view's pixels. The packet blends the preceding
+view 1:1 with fixed half RGB weight and preserves destination alpha. The common
+copy still has a 512×448 origin and 512 pitch. From it, the packet
+selects the active half once and binds two 512×128 windows at local
+source rows 0 and 96. Their nominal backing overlaps within that half.
+With local target XY, the two scissors split at row 128. Fixed UV with
+quarter-texel phase and nearest region clamp selects the matching
+source rows only. No texture padding is needed.
+
+The clean builder requires fresh positive classification of the exact
+final copied contents as overlay-free. The protected builder is only
+for the known local HP/grip HUD, including player ticks, with no other
+overlays. For either mode bind the classification to the live content
+ID and the current read's frame, identity, publication and view.
+Neither a HUD attempt, a previous CPU slot nor actor continuity
+classifies the prior final contents. Unknown or incompatible contents,
+or a classification for the other packet, skip blending.
+
+The protected builder writes 43 quadwords. It validates only its four
+sampled rectangles, each separately, and leaves local `[0,136) × [200,217)`
+untouched, including the margin around the bars and ticks. Those pixels
+remain exactly the current scene pixels; draw any new HUD afterward.
+The caller must independently establish compatibility of every sampled
+pixel in the final preceding image. Neither packet covers other HUD
+conventions or filtering modes.
+
+On refusal the packet is unchanged: skip the blend. The caller must
+own and order full DC setup, the packet and complete restoration, keep
+their storage and resource rights through completion, and account for
+any issued work. If work or restoration becomes uncertain, hold at the
+caller and never resubmit. The encoder does not enable, submit, allocate,
+flush, restore or certify live GPU work.
+
 ### Optional consecutive-pause pair
 
 Link `fullscreen_pair.c` and `paused_history.c` for the optional paused
