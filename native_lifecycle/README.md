@@ -136,6 +136,51 @@ normal return restores the full original stack and return-address registers.
 An emulator reporting running is not evidence of scene progression; verify an
 advancing render counter and preserve any stalled scheduler state for diagnosis.
 
+## Opt-in P2 travel vitals
+
+Use one zero-initialized `NLTravelState` with `nl_controller_pump_travel` for
+every pump of an opted-in controller. A nonzero, increasing episode number
+attests positively identified non-death travel in the same uninterrupted
+campaign session, from the first ACTIVE barrier through the replacement's
+ACTIVE commit. A gate sequence, a barrier, or unchanged P1 identity alone
+does not supply that authority. Keep the episode number across intervening
+loads or readiness loss if continuity is independently known. Pass zero
+on explicit disable, cancellation, or loss of authority, even if a barrier
+also sets `desired_active=0`. Report team death and P1 transition normally.
+
+For an opted-in controller, `p1_transition` withdraws an ACTIVE P2 view even
+while activation is requested and gameplay remains ready. Clearing the flag
+does not cancel retirement: wait for a newer completed render, settled
+inventory, exact final frees and owner acknowledgment. A persistent exit
+blocks replacement, and exit grants no vitals carry.
+
+The first authorized barrier can arrive during an earlier readiness-only
+withdrawal, before deletion starts. This requires continuous observation of
+the same live actors and generation, with no intervening disable, unauthorized
+barrier, exit, death, or fault. Readiness alone never authorizes carry or
+holds recreation. Once armed, keep the episode on every pump even if the
+barrier briefly clears while activation is still desired.
+
+The controller consumes each saved pair once. If an unexposed provisional
+build is cancelled normally, it can save only that build's live READY bank
+after withdrawal and complete inventory, immediately before deletion.
+Exact final-free and owner acknowledgement are still required before trying
+a fresh generation. Invalid evidence holds recreation, not retirement.
+Legacy callers continue using `nl_controller_pump`.
+
+For an optional display snapshot, the serialized, fault-free owner can call
+`nl_bridge_read_active_p2_vitals` outside the lifecycle pump. Independently
+verify the live current local view and draw, the exact actor allocation and
+generation, and the actor's current finite positive maxima. Plausible stale
+maxima cannot be detected. Keep draw storage disjoint over at least `0x1d4`
+bytes, including the renderer's word at `+0x1d0`, even if the bridge initializer
+checks a shorter extent. The legacy ACTIVE phase alone does not qualify a draw.
+
+Unavailable or invalid readings skip the snapshot without fallback or output
+changes; measured zero, including signed zero, is valid. The reader does not
+write back, grant draw or lifetime authority, change retirement capture, or
+enable a HUD automatically.
+
 ## Offline checks
 
 Run `python -m unittest discover -s tests -p 'test_native_lifecycle*.py' -v`.

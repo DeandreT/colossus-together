@@ -298,7 +298,61 @@ static int max_bits(float value, uint32_t *bits) {
         (v.u & 0x7f800000u) != 0x7f800000u;
 }
 
-int nl_bridge_publish_actor(void *user, NLContext *c) {
+static int valid_vitals(const NLTravelVitals *v) {
+    return v->hp_bits && v->hp_bits < 0x7f800000u &&
+        (v->grip_bits < 0x7f800000u || v->grip_bits == 0x80000000u);
+}
+
+int nl_bridge_read_active_p2_vitals(NLBridge *b, NLContext *c,
+                                    const NLActiveP2VitalsBinding *expected, NLActiveP2Vitals *out) {
+    NLActiveP2Vitals sample;
+    if (!out || !expected || !b || !c || b->fault ||
+        c->phase != NL_ACTIVE || c->busy || c->withdrawn || c->held ||
+        c->parent_requested || c->teardown_needed || c->error || c->cleanup_error ||
+        c->readiness != 1 || c->resource_barrier || c->intrinsics_validated != 1 ||
+        expected->actor.object != c->actor.object || expected->actor.allocation != c->actor.allocation ||
+        expected->generation != c->generation ||
+        c->canonical_p1.allocation != b->canonical_id ||
+        !same(c->canonical_p1.object, b->canonical_object) ||
+        !expected->hp_max_bits || expected->hp_max_bits >= 0x7f800000u ||
+        !expected->grip_max_bits || expected->grip_max_bits >= 0x7f800000u ||
+        !context(b, c)) return 0;
+
+    const NLAddress survival = b->config.survival, bank = b->config.survival_bank;
+    const NLAddress view = b->config.view, p1 = c->canonical_p1.object, p2 = c->actor.object;
+    if (!pointer_eq(b, survival, p1) || !pointer_eq(b, survival + 4, p2) ||
+        !eq(b, survival + 8, c->generation) || !pointer_eq(b, survival + 12, bank) ||
+        !pointer_eq(b, bank, p2) || !eq(b, bank + 4, c->generation) || !eq(b, bank + 16, 1) ||
+        !pointer_eq(b, b->config.routing, p2) || !eq(b, view + 0xe0, 1) ||
+        !pointer_eq(b, view + 0x140, p1) || !pointer_eq(b, view + 0x144, p2) ||
+        !read32(b, bank + 8, &sample.hp_bits) || !read32(b, bank + 12, &sample.grip_bits) ||
+        (sample.hp_bits > expected->hp_max_bits && sample.hp_bits != 0x80000000u) ||
+        (sample.grip_bits > expected->grip_max_bits && sample.grip_bits != 0x80000000u)) return 0;
+    sample.hp_max_bits = expected->hp_max_bits;
+    sample.grip_max_bits = expected->grip_max_bits;
+    *out = sample;
+    return 1;
+}
+
+int nl_bridge_capture_travel_vitals(NLBridge *b, NLContext *c, NLTravelVitals *out) {
+    NLTravelVitals v;
+    if (!out || !context(b, c) || (c->phase != NL_ACTIVE && c->phase != NL_BUILDING) ||
+        c->withdrawn != 1 || c->held || c->parent_requested || c->pending_creations ||
+        c->error || c->cleanup_error ||
+        (c->phase == NL_BUILDING &&
+         (c->teardown_needed != 1 || !eq(b, b->config.view + 0x144, 0))) ||
+        !canonical(b, c) || !owned(b, c) ||
+        !pointer_eq(b, b->config.routing, c->actor.object) ||
+        !eq(b, b->config.survival_bank + 16, 1) ||
+        !eq(b, b->config.charge_bank + 8, 1) ||
+        !read32(b, b->config.survival_bank + 8, &v.hp_bits) ||
+        !read32(b, b->config.survival_bank + 12, &v.grip_bits) ||
+        !valid_vitals(&v)) return 0;
+    *out = v;
+    return 1;
+}
+
+static int publish_actor(void *user, NLContext *c, const NLTravelVitals *v) {
     NLBridge *b = user;
     uint32_t hp, grip, w, i;
     uint32_t s[8], q[8];
@@ -307,6 +361,13 @@ int nl_bridge_publish_actor(void *user, NLContext *c) {
         !eq(b, b->config.horse + 4, 0) || !eq(b, b->config.routing, 0) ||
         !max_bits(b->config.get_max_hp(c->actor.object), &hp) ||
         !max_bits(b->config.get_max_grip(c->actor.object), &grip) || !work(b, c, &w)) return 0;
+    if (v) {
+        uint32_t remaining_grip = v->grip_bits & 0x7fffffffu; /* normalize -0 */
+        if (!valid_vitals(v)) return 0;
+        /* Positive finite binary32 words have numeric ordering. Never scale up. */
+        if (v->hp_bits < hp) hp = v->hp_bits;
+        if (remaining_grip < grip) grip = remaining_grip;
+    }
     s[0] = q[0] = c->actor.object; s[1] = q[1] = c->generation;
     s[2] = hp; s[3] = grip; s[4] = s[5] = s[6] = s[7] = 0;
     q[2] = q[3] = 0; q[4] = 1; q[5] = q[6] = q[7] = 0;
@@ -331,6 +392,14 @@ int nl_bridge_publish_actor(void *user, NLContext *c) {
         write32(b, b->config.horse + 4, c->actor.object) &&
         write32(b, b->config.routing, c->actor.object);
 }
+int nl_bridge_publish_actor(void *user, NLContext *c) {
+    return publish_actor(user, c, 0);
+}
+
+int nl_bridge_publish_travel_actor(void *user, NLContext *c, const NLTravelVitals *v) {
+    return v && publish_actor(user, c, v);
+}
+
 int nl_bridge_refresh_actor_work(NLBridge *b, NLContext *c) {
     uint32_t w;
     return context(b, c) && canonical(b, c) && owned(b, c) && work(b, c, &w) &&

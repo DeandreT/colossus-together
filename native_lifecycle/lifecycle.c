@@ -197,7 +197,8 @@ NLResult release_parent(NLContext *c) {
     return done(c);
 }
 
-NLResult spawn_actor(NLContext *c) {
+NLResult nl_spawn_actor_with_publisher(NLContext *c, int (*publish)(void *, NLContext *),
+                                       void *user) {
     uint32_t i;
     NLResult r = enter(c);
     if (r) return r;
@@ -221,9 +222,12 @@ NLResult spawn_actor(NLContext *c) {
     if (!epoch(c) || !p2_live(c)) return fail(c, NL_STALE);
     /* Banks must be established synchronously, before scheduler return. This is
      * not view publication and must not register P2 in P1's stock group. */
-    if (!c->fn.publish_actor(c->user, c)) return fail(c, NL_CALLBACK_FAILED);
+    if (!publish) { publish = c->fn.publish_actor; user = c->user; }
+    if (!publish(user, c)) return fail(c, NL_CALLBACK_FAILED);
     return done(c);
 }
+
+NLResult spawn_actor(NLContext *c) { return nl_spawn_actor_with_publisher(c, 0, 0); }
 
 NLResult spawn_visual(NLContext *c, uint32_t index) {
     uint32_t gp, i;

@@ -9,11 +9,15 @@ static struct {
     NLContext c;
     NLBridge b;
     NLControllerInput in;
+    NLTravelState travel;
+    uint32_t episode;
+    float max_hp, max_grip;
     uint32_t memory[32768];
     unsigned creates, prepare, withdraw, validate, published, retired, restart;
     unsigned locks, unlocks, requests, reads, fail_create;
     int intrinsic_result, allow_ack, fail_prepare, reenter, add_intrinsic;
     NLObject unlisted_child;
+    int travel_enabled;
     NLAddress next;
 } m;
 static uint32_t physical(NLAddress a) { return a & 0x1fffffffu; }
@@ -32,7 +36,8 @@ static int write32(void *u, NLAddress a, uint32_t v) {
     assert(a / 4 < sizeof(m.memory) / sizeof(m.memory[0]));
     m.memory[a / 4] = v; return 1;
 }
-static float maximum(NLAddress a) { (void)a; return 100.0f; }
+static float maximum_hp(NLAddress a) { (void)a; return m.max_hp; }
+static float maximum_grip(NLAddress a) { (void)a; return m.max_grip; }
 static NLAddress work(NLAddress a) { (void)a; return 0x7000; }
 static NLAddress create(NLAddress def, NLAddress params) {
     NLAddress a; (void)def; (void)params;
@@ -128,9 +133,10 @@ static void setup(void) {
     NLBridgeConfig cfg = {0};
     NLControllerFunctions f = {0};
     memset(&m, 0, sizeof(m)); m.next = 0x10000;
+    m.max_hp = m.max_grip = 100.0f;
     m.intrinsic_result = m.allow_ack = 1;
     cfg.read32 = read32; cfg.write32 = write32;
-    cfg.get_max_hp = cfg.get_max_grip = maximum; cfg.get_ai_work = work;
+    cfg.get_max_hp = maximum_hp; cfg.get_max_grip = maximum_grip; cfg.get_ai_work = work;
     cfg.survival = 0x1000; cfg.survival_bank = 0x1100;
     cfg.charge = 0x1200; cfg.charge_bank = 0x1300;
     cfg.horse = 0x1400; cfg.routing = 0x1500; cfg.view = 0x1600;
@@ -146,7 +152,11 @@ static void setup(void) {
     f.on_retired = retired; f.request_team_restart = restart;
     assert(nl_controller_init(&m.d, &m.c, &m.b, &f));
 }
-static NLResult pump(void) { return nl_controller_pump(&m.d, &m.in); }
+static NLResult pump(void) {
+    return m.travel_enabled ?
+        nl_controller_pump_travel(&m.d, &m.in, &m.travel, m.episode) :
+        nl_controller_pump(&m.d, &m.in);
+}
 static void activate(void) {
     assert(nl_controller_resource_permit(&m.d));
     assert(pump() == NL_OK);
@@ -577,6 +587,341 @@ static void active_inventory_settlement(int has_late_child) {
     finish_inventory_retirement(late);
     assert(!early_lock);
 }
+static void travel_bank(uint32_t hp, uint32_t grip) {
+    m.memory[(m.b.config.survival_bank + 8) / 4] = hp;
+    m.memory[(m.b.config.survival_bank + 12) / 4] = grip;
+}
+static void assert_travel_bank(uint32_t hp, uint32_t grip) {
+    assert(m.memory[(m.b.config.survival_bank + 8) / 4] == hp);
+    assert(m.memory[(m.b.config.survival_bank + 12) / 4] == grip);
+}
+static void travel_inputs(int barrier, int ready) {
+    m.in.resource_barrier = barrier;
+    m.in.desired_active = !barrier;
+    m.in.gameplay_ready = ready;
+}
+static void activate_for_travel(void) {
+    setup();
+    m.travel_enabled = 1; /* Use the opt-in pump from the first tick with episode=0. */
+    activate();
+    m.episode = 1;
+}
+static void spawn_after_travel(float max_hp, float max_grip, uint32_t grip) {
+    activate_for_travel();
+    travel_bank(0x41700000u, grip); /* HP 15 */
+    travel_inputs(1, 0);
+    drain();
+    assert(nl_controller_resource_permit(&m.d));
+    m.max_hp = max_hp;
+    m.max_grip = max_grip;
+    m.withdraw = m.locks = m.unlocks = m.requests = m.retired = m.published = 0;
+    travel_inputs(0, 1);
+    assert(pump() == NL_OK && m.c.phase == NL_BUILDING && m.creates == 8);
+    assert(!m.travel.vitals.hp_bits && !m.travel.vitals.grip_bits);
+}
+static void provisional_travel(void) {
+    spawn_after_travel(100.0f, 100.0f, 0x41a00000u);
+    assert_travel_bank(0x41700000u, 0x41a00000u);
+}
+static void travel_uninterrupted(void) {
+    static const struct {
+        float max_hp, max_grip;
+        uint32_t grip, expected_hp, expected_grip;
+    } cases[] = {
+        {100.0f, 100.0f, 0x41a00000u, 0x41700000u, 0x41a00000u}, /* unchanged */
+        {150.0f, 150.0f, 0x41a00000u, 0x41700000u, 0x41a00000u}, /* raised maxima */
+        {10.0f, 150.0f, 0x41a00000u, 0x41200000u, 0x41a00000u}, /* clamp HP only */
+        {150.0f, 5.0f, 0x41a00000u, 0x41700000u, 0x40a00000u}, /* clamp grip only */
+        {150.0f, 150.0f, 0, 0x41700000u, 0}, /* preserve zero grip */
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        spawn_after_travel(cases[i].max_hp, cases[i].max_grip, cases[i].grip);
+        assert_travel_bank(cases[i].expected_hp, cases[i].expected_grip);
+        assert(pump() == NL_OK && m.c.phase == NL_ACTIVE && m.published == 1);
+        assert(m.creates == 8 && !m.restart);
+    }
+}
+static void travel_active_settlement(int has_late_child) {
+    NLObject late = {0};
+    uint32_t old_generation;
+    activate_for_travel();
+    old_generation = m.c.generation;
+    travel_bank(0x41700000u, 0x41a00000u); /* HP 15, grip 20 on withdrawal */
+    travel_inputs(1, 0);
+    assert(pump() == NL_OK && m.withdraw == 1 && !m.locks);
+    m.c.pending_creations = 1;
+    ++m.in.completed_render;
+    assert(pump() == NL_OK && m.c.phase == NL_ACTIVE && !m.locks);
+    assert(!m.travel.vitals.hp_bits && !m.travel.vitals.grip_bits);
+    assert(m.memory[(m.b.config.survival_bank + 16) / 4] == 1);
+    travel_bank(0x41400000u, 0x40a00000u); /* HP 12, grip 5 at settlement */
+    if (has_late_child) late = complete_child();
+    else m.c.pending_creations = 0;
+    assert(pump() == NL_OK && m.c.phase == NL_DRAINING);
+    finish_inventory_retirement(late);
+    m.published = 0;
+    travel_inputs(0, 1);
+    assert(pump() == NL_OK && m.c.phase == NL_BUILDING && m.c.generation == old_generation + 1);
+    assert_travel_bank(0x41400000u, 0x40a00000u);
+    assert(pump() == NL_OK && m.c.phase == NL_ACTIVE && m.creates == 8);
+}
+static void travel_barrier_order(int readiness_first) {
+    NLObject late;
+    uint32_t generation;
+    setup(); m.travel_enabled = 1;
+    activate();
+    generation = m.c.generation;
+    travel_bank(0x41700000u, 0x41a00000u);
+    if (readiness_first) {
+        travel_inputs(0, 0);
+        assert(pump() == NL_OK && m.withdraw == 1 && !m.locks);
+        assert(!m.travel.episode && !m.travel.vitals.hp_bits);
+    }
+    m.episode = 1;
+    travel_inputs(1, 0);
+    m.c.pending_creations = 1;
+    assert(pump() == NL_OK && m.c.phase == NL_ACTIVE && m.withdraw == 1 && !m.locks);
+    ++m.in.completed_render;
+    assert(pump() == NL_OK && m.c.phase == NL_ACTIVE && !m.locks);
+    assert(!m.travel.vitals.hp_bits && !m.travel.vitals.grip_bits);
+    assert(m.memory[(m.b.config.survival_bank + 16) / 4] == 1);
+    travel_bank(0x41400000u, 0x40a00000u); /* HP 12, grip 5 at the final sample */
+    late = complete_child();
+    if (!readiness_first) travel_inputs(0, 1); /* barrier dips at the safe point */
+    assert(pump() == NL_OK && m.c.phase == NL_DRAINING);
+    if (!readiness_first) travel_inputs(0, 0);
+    finish_inventory_retirement(late);
+    travel_inputs(0, 1);
+    m.published = 0;
+    assert(pump() == NL_OK && m.c.phase == NL_BUILDING && m.c.generation == generation + 1);
+    assert_travel_bank(0x41400000u, 0x40a00000u);
+    assert(pump() == NL_OK && m.c.phase == NL_ACTIVE && m.creates == 8);
+}
+static void readiness_only(void) {
+    setup(); m.travel_enabled = 1;
+    activate();
+    travel_bank(0x41700000u, 0x41a00000u);
+    travel_inputs(0, 0);
+    assert(pump() == NL_OK && m.withdraw == 1 && !m.locks);
+    ++m.in.completed_render;
+    assert(pump() == NL_OK && m.c.phase == NL_DRAINING);
+    finish_inventory_retirement((NLObject){0});
+    m.published = 0;
+    travel_inputs(0, 1);
+    assert(pump() == NL_OK && m.c.phase == NL_BUILDING && m.creates == 8);
+    assert_travel_bank(0x42c80000u, 0x42c80000u); /* ordinary creation, no trip */
+    assert(pump() == NL_OK && m.c.phase == NL_ACTIVE && !m.restart);
+}
+static void travel_ineligible_withdrawal(void) {
+    enum { DISABLED_FIRST, DISABLED_LATER, UNAUTHORIZED_BARRIER, P1_EXIT, P1_CHANGED, AFTER_DELETE };
+    unsigned reason;
+    for (reason = DISABLED_FIRST; reason <= AFTER_DELETE; ++reason) {
+        setup(); m.travel_enabled = 1;
+        activate();
+        travel_bank(0x41700000u, 0x41a00000u);
+        travel_inputs(0, 0);
+        if (reason == DISABLED_FIRST) m.in.desired_active = 0;
+        assert(pump() == NL_OK && m.withdraw == 1 && !m.locks);
+        if (reason == DISABLED_LATER) m.in.desired_active = 0;
+        if (reason == UNAUTHORIZED_BARRIER) travel_inputs(1, 0);
+        if (reason == P1_EXIT) m.in.p1_transition = 1;
+        if (reason == P1_CHANGED) {
+            NLObject old = m.in.canonical_p1;
+            m.memory[0x6100 / 4] = 0x6100;
+            nl_bridge_canonical_admitted(&m.b, 0x6100);
+            assert(!m.b.fault && nl_bridge_mark_final_free(&m.b, old.object) == 1);
+            m.in.canonical_p1 = (NLObject){m.b.canonical_object, m.b.canonical_id};
+        }
+        if (reason == AFTER_DELETE) ++m.in.completed_render;
+        assert(pump() == NL_OK);
+        m.in.p1_transition = 0;
+        m.episode = 1;
+        travel_inputs(1, 0);
+        ++m.in.completed_render;
+        assert(pump() == NL_OK && m.c.phase == NL_DRAINING);
+        assert(!m.travel.vitals.hp_bits && !m.travel.vitals.grip_bits);
+        finish_inventory_retirement((NLObject){0});
+        travel_inputs(0, 1);
+        assert(pump() == NL_OK && m.c.phase == NL_QUIESCENT && m.creates == 4);
+    }
+}
+static void assert_vitals_unavailable(const NLActiveP2VitalsBinding *binding) {
+    NLActiveP2Vitals sample = {1, 2, 3, 4};
+    assert(!nl_bridge_read_active_p2_vitals(&m.b, &m.c, binding, &sample));
+    assert(sample.hp_bits == 1 && sample.hp_max_bits == 2 &&
+           sample.grip_bits == 3 && sample.grip_max_bits == 4);
+}
+static void travel_interrupted(int barrier, int revoke) {
+    NLObject late;
+    uint32_t provisional_generation, validates;
+    provisional_travel();
+    const uint32_t max_bits = 0x42c80000u; /* 100 */
+    const NLActiveP2VitalsBinding provisional = {m.c.actor, m.c.generation, max_bits, max_bits};
+    const NLAddress view = m.b.config.view;
+    const NLAddress bank = m.b.config.survival_bank;
+    m.memory[(view + 0x140) / 4] = m.c.canonical_p1.object;
+    assert_vitals_unavailable(&provisional);
+    provisional_generation = m.c.generation;
+    m.c.pending_creations = 1;
+    validates = m.validate;
+    assert(pump() == NL_OK && m.c.phase == NL_BUILDING && m.validate == validates + 1);
+    assert(!m.locks && !m.published); /* complete discovery, but still pending */
+    travel_inputs(barrier, 0);
+    m.intrinsic_result = 0;
+    assert(pump() == NL_OK && m.c.phase == NL_BUILDING && m.withdraw == 1 && !m.locks);
+    assert_vitals_unavailable(&provisional);
+    assert(!m.travel.vitals.hp_bits && !m.travel.vitals.grip_bits);
+    travel_bank(0x41200000u, 0x41000000u); /* HP 10, grip 8 while inventory pending */
+    m.intrinsic_result = 1;
+    assert(pump() == NL_OK && m.c.phase == NL_BUILDING && !m.locks);
+    assert(!m.travel.vitals.hp_bits && !m.travel.vitals.grip_bits);
+    if (revoke) {
+        m.episode = 0; /* revocation must not bypass common fresh inventory */
+        assert(pump() == NL_OK && m.c.phase == NL_BUILDING && !m.locks);
+    }
+    late = complete_child();
+    travel_bank(0x41400000u, 0x40a00000u); /* HP 12, grip 5 at cancellation */
+    if (!barrier) travel_inputs(0, 1); /* readiness may recover before the drain */
+    assert(pump() == NL_OK && m.c.phase == NL_DRAINING);
+    assert(m.c.generation == provisional_generation && !m.published);
+    if (revoke) assert(!m.travel.vitals.hp_bits && !m.travel.vitals.grip_bits);
+    travel_inputs(0, 0);
+    finish_inventory_retirement(late);
+    travel_bank(0, 0x7f800000u); /* Invalidated old storage is no longer a source. */
+    travel_inputs(0, 1);
+    assert(pump() == NL_OK);
+    if (revoke) {
+        assert(m.c.phase == NL_QUIESCENT && m.creates == 8 && !m.published);
+        return;
+    }
+    assert(m.c.phase == NL_BUILDING && m.creates == 12);
+    assert(m.c.generation == provisional_generation + 1 && m.episode == 1);
+    assert_travel_bank(0x41400000u, 0x40a00000u);
+    assert(pump() == NL_OK && m.c.phase == NL_ACTIVE && m.creates == 12 && m.published == 1);
+    assert(!m.restart && !m.d.handled_death);
+
+    const NLActiveP2VitalsBinding active = {m.c.actor, m.c.generation, max_bits, max_bits};
+    NLActiveP2Vitals sample;
+    assert_vitals_unavailable(&provisional);
+    assert(nl_bridge_read_active_p2_vitals(&m.b, &m.c, &active, &sample));
+    assert(sample.hp_bits == 0x41400000u && sample.grip_bits == 0x40a00000u);
+    assert(sample.hp_max_bits == max_bits && sample.grip_max_bits == max_bits);
+    travel_bank(0x41400000u, 0x80000000u);
+    assert(nl_bridge_read_active_p2_vitals(&m.b, &m.c, &active, &sample));
+    assert(sample.hp_bits == 0x41400000u && sample.grip_bits == 0x80000000u);
+    m.memory[(bank + 16) / 4] = 0;
+    assert_vitals_unavailable(&active);
+}
+static void travel_blocked(void) {
+    unsigned reason;
+    for (reason = 0; reason < 7; ++reason) {
+        provisional_travel();
+        travel_inputs(1, 0);
+        if (reason == 0) m.episode = 0; /* explicit revoke hidden by a barrier */
+        if (reason == 1) m.in.resource_barrier = 0; /* desired=0 outside barrier */
+        if (reason == 2) travel_bank(0x41700000u, 0xbf800000u);
+        if (reason == 3) m.memory[(m.b.config.survival_bank + 16) / 4] = 0;
+        if (reason == 4) {
+            /* Even successful withdrawal cannot make an exposed build eligible. */
+            m.d.view_exposed = 1;
+            m.memory[(m.b.config.view + 0x144) / 4] = m.c.actor.object;
+            assert(pump() == NL_OK && m.c.phase == NL_BUILDING && !m.locks);
+            ++m.in.completed_render;
+        }
+        if (reason == 5) {
+            NLObject old = m.in.canonical_p1;
+            m.memory[0x6100 / 4] = 0x6100;
+            nl_bridge_canonical_admitted(&m.b, 0x6100);
+            assert(!m.b.fault && nl_bridge_mark_final_free(&m.b, old.object) == 1);
+            m.in.canonical_p1 = (NLObject){m.b.canonical_object, m.b.canonical_id};
+        }
+        if (reason == 6) m.memory[(m.b.config.charge_bank + 8) / 4] = 0;
+        assert(pump() == NL_OK && m.c.phase == NL_DRAINING);
+        assert(!m.travel.vitals.hp_bits && !m.travel.vitals.grip_bits);
+        finish_cancel();
+        travel_inputs(0, 1);
+        assert(pump() == NL_OK && m.c.phase == NL_QUIESCENT && m.creates == 8);
+        assert(!m.restart && !m.d.handled_death);
+    }
+}
+static void travel_death_or_exit(void) {
+    unsigned exiting;
+    for (exiting = 0; exiting < 2; ++exiting) {
+        provisional_travel();
+        /* Even with ready=desired=1, P1 exit must not commit or spawn. */
+        m.in.p1_transition = exiting;
+        m.in.team_death = !exiting;
+        m.in.death_epoch = 37;
+        assert(pump() == NL_OK && m.c.phase == NL_DRAINING && !m.published);
+        assert(!m.travel.vitals.hp_bits && !m.travel.vitals.grip_bits);
+        finish_cancel();
+        assert(pump() == NL_OK && m.c.phase == NL_QUIESCENT && m.restart == !exiting);
+        m.in.team_death = m.in.p1_transition = m.episode = 0;
+        assert(pump() == NL_OK && m.c.phase == NL_BUILDING);
+        assert_travel_bank(0x42c80000u, 0x42c80000u); /* no carry into fresh start */
+    }
+}
+static void travel_active_exit(void) {
+    setup();
+    activate();
+    m.in.p1_transition = 1;
+    assert(pump() == NL_OK && m.c.phase == NL_ACTIVE && !m.withdraw);
+    assert(m.memory[(m.b.config.view + 0x144) / 4] == m.c.actor.object);
+
+    for (int persistent = 0; persistent <= 1; ++persistent) {
+        setup();
+        m.travel_enabled = 1;
+        m.in.completed_render = 9;
+        activate();
+        const NLObject actor = m.c.actor, p1 = m.c.canonical_p1;
+        const NLAddress view = m.b.config.view + 0x144;
+        const unsigned validates = m.validate, creates = m.creates;
+        assert(m.in.desired_active && m.in.gameplay_ready && !m.in.resource_barrier &&
+               !m.in.team_death && m.memory[view / 4] == actor.object);
+        travel_bank(0x41700000u, 0x41a00000u); /* 15 HP / 20 grip */
+        m.in.p1_transition = 1;
+        assert(pump() == NL_OK && m.c.phase == NL_ACTIVE && m.withdraw == 1);
+        assert(!m.memory[view / 4] && m.d.retiring && m.d.withdrawn_render == 9);
+
+        m.in.p1_transition = persistent;
+        assert(pump() == NL_OK && m.c.phase == NL_ACTIVE && m.withdraw == 1 &&
+               m.validate == validates && !m.locks && !nl_controller_resource_permit(&m.d));
+        ++m.in.completed_render;
+        m.c.pending_creations = 1;
+        assert(pump() == NL_OK && m.c.phase == NL_ACTIVE && m.validate == validates + 1 &&
+               !m.locks && !nl_controller_resource_permit(&m.d));
+        const NLObject late = complete_child();
+        assert(pump() == NL_OK && m.c.phase == NL_DRAINING && m.c.child_count == 4);
+        assert(!m.travel.vitals.hp_bits && !m.travel.vitals.grip_bits);
+        m.in.gameplay_ready = 0;
+        finish_inventory_retirement(late);
+        assert(m.c.phase == NL_QUIESCENT && m.creates == creates && !m.memory[view / 4]);
+        assert(nl_bridge_lifetime(&m.b, p1.object, p1.allocation) == NL_LIVE);
+
+        if (persistent) {
+            m.in.gameplay_ready = 1;
+            assert(pump() == NL_OK && m.c.phase == NL_QUIESCENT && m.creates == creates);
+            m.in.gameplay_ready = 0;
+            m.in.p1_transition = 0;
+        }
+        assert(pump() == NL_OK && m.c.phase == NL_QUIESCENT && m.creates == creates);
+        m.in.gameplay_ready = 1;
+        m.published = 0;
+        assert(pump() == NL_OK && m.c.phase == NL_BUILDING && m.creates == creates + 4 &&
+               m.c.actor.allocation != actor.allocation && !m.memory[view / 4]);
+        assert_travel_bank(0x42c80000u, 0x42c80000u); /* Fresh 100/100, no carry. */
+        assert(pump() == NL_OK && m.c.phase == NL_ACTIVE && m.published == 1);
+        assert(m.memory[view / 4] == m.c.actor.object && m.withdraw == 1 &&
+               !m.d.pending_death && !m.d.handled_death && !m.restart);
+    }
+}
+static void travel_failed_inventory(void) {
+    provisional_travel();
+    travel_inputs(1, 0);
+    m.intrinsic_result = -1; /* complete inventory, but not a normal cancellation */
+    assert(pump() == NL_CALLBACK_FAILED && m.c.error && m.d.fault);
+    assert(m.c.phase == NL_DRAINING && !m.travel.vitals.hp_bits && !m.travel.vitals.grip_bits);
+}
 int main(int argc, char **argv) {
     assert(argc == 2);
     if (!strcmp(argv[1], "normal")) normal();
@@ -600,6 +945,22 @@ int main(int argc, char **argv) {
         building_inventory_settlement(FIRST_INVENTORY_IN_CLEANUP);
     else if (!strcmp(argv[1], "active-inventory-settles-with-child")) active_inventory_settlement(1);
     else if (!strcmp(argv[1], "active-inventory-settles-without-child")) active_inventory_settlement(0);
+    else if (!strcmp(argv[1], "travel-uninterrupted")) travel_uninterrupted();
+    else if (!strcmp(argv[1], "travel-active-settlement")) {
+        travel_active_settlement(0);
+        travel_active_settlement(1);
+    }
+    else if (!strcmp(argv[1], "travel-readiness-before-barrier")) travel_barrier_order(1);
+    else if (!strcmp(argv[1], "travel-barrier-dips-at-capture")) travel_barrier_order(0);
+    else if (!strcmp(argv[1], "travel-readiness-only")) readiness_only();
+    else if (!strcmp(argv[1], "travel-ineligible-withdrawal")) travel_ineligible_withdrawal();
+    else if (!strcmp(argv[1], "travel-second-barrier")) travel_interrupted(1, 0);
+    else if (!strcmp(argv[1], "travel-readiness-loss")) travel_interrupted(0, 0);
+    else if (!strcmp(argv[1], "travel-revoke-with-pending-child")) travel_interrupted(1, 1);
+    else if (!strcmp(argv[1], "travel-blocked")) travel_blocked();
+    else if (!strcmp(argv[1], "travel-death-or-exit")) travel_death_or_exit();
+    else if (!strcmp(argv[1], "travel-active-exit")) travel_active_exit();
+    else if (!strcmp(argv[1], "travel-failed-inventory")) travel_failed_inventory();
     else assert(0);
     puts("ok"); return 0;
 }

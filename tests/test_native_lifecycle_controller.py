@@ -71,6 +71,19 @@ class NativeControllerTests(unittest.TestCase):
             "inventory-settles-during-cleanup",
             "active-inventory-settles-with-child",
             "active-inventory-settles-without-child",
+            "travel-uninterrupted",
+            "travel-active-settlement",
+            "travel-readiness-before-barrier",
+            "travel-barrier-dips-at-capture",
+            "travel-readiness-only",
+            "travel-ineligible-withdrawal",
+            "travel-second-barrier",
+            "travel-readiness-loss",
+            "travel-revoke-with-pending-child",
+            "travel-blocked",
+            "travel-death-or-exit",
+            "travel-active-exit",
+            "travel-failed-inventory",
         ):
             with self.subTest(scenario=scenario):
                 result = subprocess.run(
