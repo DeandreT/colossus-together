@@ -2109,6 +2109,148 @@ def test_coop_pads_keyboard_output_unchanged(source, tmp_path, keyboard_pads):
     assert snapshot(destination) == output
 
 
+@pytest.mark.parametrize(
+    ("shortcut", "chord", "members"),
+    [
+        (
+            "ResetVM",
+            "Keyboard/1 & Keyboard/S",
+            "Keyboard/1 (pad1/r1) and Keyboard/S (pad1/square)",
+        ),
+        (
+            "SwapMemCards",
+            "SDL-001/RightShoulder & SDL-1/FaceWest",
+            "SDL-1/RightShoulder (pad2/r1) and SDL-1/FaceWest (pad2/square)",
+        ),
+        (
+            "ShutdownVM",
+            "Keyboard/1 & Keyboard/S & Keyboard/T & Keyboard/Q",
+            (
+                "Keyboard/1 (pad1/r1) and Keyboard/S (pad1/square) and "
+                "Keyboard/T (pad1/triangle) and Keyboard/Q (pad1/cross)"
+            ),
+        ),
+    ],
+)
+def test_coop_pads_same_player_chord_refuses_before_writing(
+    source, tmp_path, keyboard_pads, shortcut, chord, members
+):
+    ini = source / "inis/PCSX2.ini"
+    ini.write_text(
+        ini.read_text().replace(
+            "[Hotkeys]\n", f"[Hotkeys]\n{shortcut} = Keyboard/Insert\n{shortcut} = {chord}\n"
+        )
+    )
+    if "SDL-" in chord:
+        game = source / "gamesettings/SCUS-97472_C19A374E.ini"
+        game.write_text("[Pad2]\nR1 = SDL-01/RightShoulder\nSquare = SDL-1/FaceWest\n")
+    before = snapshot(source)
+    destination = tmp_path / "absent" / "private"
+    with pytest.raises(ProfileError, match="Co-op shortcut chord overlap") as error:
+        prepare_profile(source, destination, **_PAD_OPTIONS)
+    assert str(error.value) == (
+        f"Co-op shortcut chord overlap: {members} complete Hotkeys/{shortcut} in the main INI"
+    )
+    assert not destination.parent.exists()
+
+    relaxed = tmp_path / "relaxed"
+    expected = prepare_profile(source, relaxed, **_REVISION)
+    baseline = snapshot(relaxed)
+    for check in (_COOP_OPTIONS, _STICK_OPTIONS):
+        assert prepare_profile(source, relaxed, **check) == expected
+        assert snapshot(relaxed) == baseline
+    output = (relaxed / "PCSX2/inis/PCSX2.ini").read_text()
+    assert f"{shortcut} = {chord}\n" in output
+    assert "TogglePause = Keyboard/Pause\n" in output
+    assert snapshot(source) == before
+
+
+@pytest.mark.parametrize(
+    ("game_value", "named_value", "expected_layer"),
+    [
+        ("Keyboard/1 & Keyboard/S", None, "selected-game INI"),
+        ("", None, None),
+        ("", "Keyboard/1 & Keyboard/S", "named input profile"),
+        ("Keyboard/1 & Keyboard/S", "", None),
+    ],
+)
+def test_coop_pads_same_player_chords_respect_effective_layers(
+    source, tmp_path, keyboard_pads, game_value, named_value, expected_layer
+):
+    ini = source / "inis/PCSX2.ini"
+    ini.write_text(
+        ini.read_text().replace("[Hotkeys]\n", "[Hotkeys]\nResetVM = Keyboard/1 & Keyboard/S\n")
+    )
+    game = source / "gamesettings/SCUS-97472_C19A374E.ini"
+    selection = ""
+    if named_value is not None:
+        named = source / "inputprofiles/Complete.ini"
+        named.parent.mkdir()
+        named.write_text(
+            "[Pad]\nUseProfileHotkeyBindings = true\n"
+            + keyboard_pads
+            + f"[Hotkeys]\nResetVM = {named_value}\n"
+        )
+        selection = "[EmuCore]\nInputProfileName = Complete\n"
+    game.write_text(selection + f"[Hotkeys]\nResetVM = {game_value}\n")
+
+    destination = tmp_path / "absent" / "private"
+    if expected_layer:
+        with pytest.raises(ProfileError, match="Co-op shortcut chord overlap") as error:
+            prepare_profile(source, destination, **_PAD_OPTIONS)
+        assert str(error.value).endswith(f"Hotkeys/ResetVM in the {expected_layer}")
+        assert not destination.parent.exists()
+    else:
+        expected = prepare_profile(source, destination, dry_run=True, **_REVISION)
+        assert prepare_profile(source, destination, **_PAD_OPTIONS) == expected
+        assert prepare_profile(source, destination, **_REVISION) == expected
+
+
+@pytest.mark.parametrize(
+    ("shortcut", "chord"),
+    [
+        ("ResetVM", "Keyboard/1 & Keyboard/1"),
+        ("ResetVM", "Keyboard/1 & Keyboard/Insert"),
+        ("ResetVM", "Keyboard/1 & Keyboard/s"),
+        ("ResetVM", "Keyboard/1 & Keyboard/S & Keyboard/T & Keyboard/Q & Keyboard/R"),
+        ("ResetVM", "SDL-0/-LeftX & SDL-00/+LeftX & Keyboard/1"),
+        ("NextSaveStateSlot", "Keyboard/1 & Keyboard/S"),
+    ],
+)
+def test_coop_pads_same_player_chord_exclusions(
+    source, tmp_path, keyboard_pads, shortcut, chord
+):
+    ini = source / "inis/PCSX2.ini"
+    ini.write_text(
+        ini.read_text().replace("[Hotkeys]\n", f"[Hotkeys]\n{shortcut} = {chord}\n")
+    )
+    game = source / "gamesettings/SCUS-97472_C19A374E.ini"
+    game.write_text("[Pad1]\nLLeft = SDL-0/-LeftX\nLRight = SDL-0/+LeftX\n")
+    destination = tmp_path / "private"
+    expected = prepare_profile(source, destination, dry_run=True, **_REVISION)
+    assert prepare_profile(source, destination, **_PAD_OPTIONS) == expected
+    assert f"{shortcut} = {chord}\n" in (destination / "PCSX2/inis/PCSX2.ini").read_text()
+
+
+def test_coop_pads_same_player_chord_counts_half_pressure(source, tmp_path, keyboard_pads):
+    ini = source / "inis/PCSX2.ini"
+    ini.write_text(
+        ini.read_text().replace(
+            "[Hotkeys]\n", "[Hotkeys]\nResetVM = SDL-00/+LeftX & Keyboard/1\n"
+        )
+    )
+    game = source / "gamesettings/SCUS-97472_C19A374E.ini"
+    game.write_text(
+        "[Pad1]\nPressure = SDL-0/-LeftX\nPressureScale = 0\nPressureModifier = 0.50\n"
+    )
+    destination = tmp_path / "absent" / "private"
+    with pytest.raises(
+        ProfileError, match=r"SDL-0/\+LeftX \(pad1/pressure\).*Keyboard/1 \(pad1/r1\)"
+    ):
+        prepare_profile(source, destination, **_PAD_OPTIONS)
+    assert not destination.parent.exists()
+
+
 @pytest.mark.parametrize(("pad", "key"), [(1, "Q"), (2, "6")])
 @pytest.mark.parametrize("kind", ["missing", "blank", "zero-scale", "disabled-sdl"])
 def test_coop_pads_requires_effective_buttons(

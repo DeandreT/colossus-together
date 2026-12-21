@@ -209,17 +209,19 @@ standalone save-state, load-state (including backup and fixed slots), VM reset,
 bindings: a single main `TogglePause` replaced by `Keyboard/Pause` is not
 scanned, and the separate `Keyboard/Pause` reservation still applies.
 For these shortcuts, it also rejects chords of two to four distinct controls
-when every member is mapped and both pads contribute. This includes keyboard keys,
-named SDL buttons, signed SDL stick axes, and positive named SDL triggers.
+when every member is mapped and both pads contribute. The full-pad check also
+rejects these chords when all members are mapped to one pad. This includes
+keyboard keys, named SDL buttons, signed SDL stick axes, and positive named SDL
+triggers.
 Opposite signs of the same SDL device axis cannot complete the chord together.
 When an inactive sign clears an ordinary direct action, that zero write
 does not add a shortcut member. The half-modifier `Pressure` check still
 counts both signs for shortcut conflicts.
 The diagnostic identifies one mapped pad action per chord input, the
 registered shortcut, and its effective settings layer.
-Partial overlaps, single-pad chords, repeated controls, chords longer than four
-inputs, other shortcuts, and unsupported spellings are outside this additional
-check. The existing INI syntax is unchanged.
+Partial overlaps, repeated controls, chords longer than four inputs, other
+shortcuts, and unsupported spellings are outside this additional check. The
+existing INI syntax is unchanged.
 
 Use `--check-coop-sticks` (Python: `check_coop_sticks=True`) to also require all
 eight left- and right-stick directions on both pads. It implies

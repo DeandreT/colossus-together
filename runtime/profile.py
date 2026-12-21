@@ -582,7 +582,7 @@ def _coop_opposite_stick_key(key):
     return None
 
 
-def _check_coop_shortcuts(pad1, pad2, hotkey_layers):
+def _check_coop_shortcuts(pad1, pad2, hotkey_layers, *, check_pads):
     inputs = pad1 | pad2
     for shortcut in _COOP_SHORTCUTS:
         setting = ("hotkeys", shortcut.lower())
@@ -609,7 +609,7 @@ def _check_coop_shortcuts(pad1, pad2, hotkey_layers):
                     continue
                 first = [f"{key} ({pad1[key]})" for key in keys if key in pad1]
                 second = [f"{key} ({pad2[key]})" for key in keys if key in pad2]
-                if first and second:
+                if check_pads or (first and second):
                     members = " and ".join(first + second)
                     raise ProfileError(
                         f"Co-op shortcut chord overlap: {members} complete "
@@ -797,7 +797,7 @@ def _check_coop_bindings(
             raise ProfileError(
                 f"Co-op bindings require a supported direct input on {section}"
             )
-    _check_coop_shortcuts(pads["pad1"], pads["pad2"], hotkey_layers)
+    _check_coop_shortcuts(pads["pad1"], pads["pad2"], hotkey_layers, check_pads=check_pads)
     if check_sticks:
         _check_coop_actions(
             actions, full_pads=check_pads, half_pressure_pads=half_pressure_pads
