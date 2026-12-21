@@ -303,6 +303,37 @@ static int valid_vitals(const NLTravelVitals *v) {
         (v->grip_bits < 0x7f800000u || v->grip_bits == 0x80000000u);
 }
 
+int nl_bridge_read_active_p2_vitals(NLBridge *b, NLContext *c,
+                                    const NLActiveP2VitalsBinding *expected, NLActiveP2Vitals *out) {
+    NLActiveP2Vitals sample;
+    if (!out || !expected || !b || !c || b->fault ||
+        c->phase != NL_ACTIVE || c->busy || c->withdrawn || c->held ||
+        c->parent_requested || c->teardown_needed || c->error || c->cleanup_error ||
+        c->readiness != 1 || c->resource_barrier || c->intrinsics_validated != 1 ||
+        expected->actor.object != c->actor.object || expected->actor.allocation != c->actor.allocation ||
+        expected->generation != c->generation ||
+        c->canonical_p1.allocation != b->canonical_id ||
+        !same(c->canonical_p1.object, b->canonical_object) ||
+        !expected->hp_max_bits || expected->hp_max_bits >= 0x7f800000u ||
+        !expected->grip_max_bits || expected->grip_max_bits >= 0x7f800000u ||
+        !context(b, c)) return 0;
+
+    const NLAddress survival = b->config.survival, bank = b->config.survival_bank;
+    const NLAddress view = b->config.view, p1 = c->canonical_p1.object, p2 = c->actor.object;
+    if (!pointer_eq(b, survival, p1) || !pointer_eq(b, survival + 4, p2) ||
+        !eq(b, survival + 8, c->generation) || !pointer_eq(b, survival + 12, bank) ||
+        !pointer_eq(b, bank, p2) || !eq(b, bank + 4, c->generation) || !eq(b, bank + 16, 1) ||
+        !pointer_eq(b, b->config.routing, p2) || !eq(b, view + 0xe0, 1) ||
+        !pointer_eq(b, view + 0x140, p1) || !pointer_eq(b, view + 0x144, p2) ||
+        !read32(b, bank + 8, &sample.hp_bits) || !read32(b, bank + 12, &sample.grip_bits) ||
+        (sample.hp_bits > expected->hp_max_bits && sample.hp_bits != 0x80000000u) ||
+        (sample.grip_bits > expected->grip_max_bits && sample.grip_bits != 0x80000000u)) return 0;
+    sample.hp_max_bits = expected->hp_max_bits;
+    sample.grip_max_bits = expected->grip_max_bits;
+    *out = sample;
+    return 1;
+}
+
 int nl_bridge_capture_travel_vitals(NLBridge *b, NLContext *c, NLTravelVitals *out) {
     NLTravelVitals v;
     if (!out || !context(b, c) || (c->phase != NL_ACTIVE && c->phase != NL_BUILDING) ||

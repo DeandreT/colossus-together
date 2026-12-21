@@ -162,6 +162,19 @@ Exact final-free and owner acknowledgement are still required before trying
 a fresh generation. Invalid evidence holds recreation, not retirement.
 Legacy callers continue using `nl_controller_pump`.
 
+For an optional display snapshot, the serialized, fault-free owner can call
+`nl_bridge_read_active_p2_vitals` outside the lifecycle pump. Independently
+verify the live current local view and draw, the exact actor allocation and
+generation, and the actor's current finite positive maxima. Plausible stale
+maxima cannot be detected. Keep draw storage disjoint over at least `0x1d4`
+bytes, including the renderer's word at `+0x1d0`, even if the bridge initializer
+checks a shorter extent. The legacy ACTIVE phase alone does not qualify a draw.
+
+Unavailable or invalid readings skip the snapshot without fallback or output
+changes; measured zero, including signed zero, is valid. The reader does not
+write back, grant draw or lifetime authority, change retirement capture, or
+enable a HUD automatically.
+
 ## Offline checks
 
 Run `python -m unittest discover -s tests -p 'test_native_lifecycle*.py' -v`.

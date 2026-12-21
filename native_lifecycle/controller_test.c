@@ -745,10 +745,22 @@ static void travel_ineligible_withdrawal(void) {
         assert(pump() == NL_OK && m.c.phase == NL_QUIESCENT && m.creates == 4);
     }
 }
+static void assert_vitals_unavailable(const NLActiveP2VitalsBinding *binding) {
+    NLActiveP2Vitals sample = {1, 2, 3, 4};
+    assert(!nl_bridge_read_active_p2_vitals(&m.b, &m.c, binding, &sample));
+    assert(sample.hp_bits == 1 && sample.hp_max_bits == 2 &&
+           sample.grip_bits == 3 && sample.grip_max_bits == 4);
+}
 static void travel_interrupted(int barrier, int revoke) {
     NLObject late;
     uint32_t provisional_generation, validates;
     provisional_travel();
+    const uint32_t max_bits = 0x42c80000u; /* 100 */
+    const NLActiveP2VitalsBinding provisional = {m.c.actor, m.c.generation, max_bits, max_bits};
+    const NLAddress view = m.b.config.view;
+    const NLAddress bank = m.b.config.survival_bank;
+    m.memory[(view + 0x140) / 4] = m.c.canonical_p1.object;
+    assert_vitals_unavailable(&provisional);
     provisional_generation = m.c.generation;
     m.c.pending_creations = 1;
     validates = m.validate;
@@ -757,6 +769,7 @@ static void travel_interrupted(int barrier, int revoke) {
     travel_inputs(barrier, 0);
     m.intrinsic_result = 0;
     assert(pump() == NL_OK && m.c.phase == NL_BUILDING && m.withdraw == 1 && !m.locks);
+    assert_vitals_unavailable(&provisional);
     assert(!m.travel.vitals.hp_bits && !m.travel.vitals.grip_bits);
     travel_bank(0x41200000u, 0x41000000u); /* HP 10, grip 8 while inventory pending */
     m.intrinsic_result = 1;
@@ -786,6 +799,18 @@ static void travel_interrupted(int barrier, int revoke) {
     assert_travel_bank(0x41400000u, 0x40a00000u);
     assert(pump() == NL_OK && m.c.phase == NL_ACTIVE && m.creates == 12 && m.published == 1);
     assert(!m.restart && !m.d.handled_death);
+
+    const NLActiveP2VitalsBinding active = {m.c.actor, m.c.generation, max_bits, max_bits};
+    NLActiveP2Vitals sample;
+    assert_vitals_unavailable(&provisional);
+    assert(nl_bridge_read_active_p2_vitals(&m.b, &m.c, &active, &sample));
+    assert(sample.hp_bits == 0x41400000u && sample.grip_bits == 0x40a00000u);
+    assert(sample.hp_max_bits == max_bits && sample.grip_max_bits == max_bits);
+    travel_bank(0x41400000u, 0x80000000u);
+    assert(nl_bridge_read_active_p2_vitals(&m.b, &m.c, &active, &sample));
+    assert(sample.hp_bits == 0x41400000u && sample.grip_bits == 0x80000000u);
+    m.memory[(bank + 16) / 4] = 0;
+    assert_vitals_unavailable(&active);
 }
 static void travel_blocked(void) {
     unsigned reason;
