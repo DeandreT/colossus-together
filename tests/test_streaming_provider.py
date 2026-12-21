@@ -63,6 +63,28 @@ class ProviderTests(unittest.TestCase):
                 result = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
                 self.assertRegex(result.stdout, r"provider checks passed; caller-owned storage=\d+ bytes")
 
+    def test_checked_queue_host_and_sanitizers(self):
+        cc = shutil.which("cc")
+        if not cc:
+            self.skipTest("host C compiler unavailable")
+        with tempfile.TemporaryDirectory(prefix="streaming-queue-") as temp:
+            for sanitize in (False, True):
+                exe = Path(temp) / ("sanitized" if sanitize else "checked-queue")
+                flags = ["-O2"]
+                if sanitize:
+                    flags = ["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                             "-fno-sanitize-recover=all", "-fno-pie", "-no-pie"]
+                subprocess.run(
+                    [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic",
+                     "-ffp-contract=off", *flags,
+                     *(str(SOURCE / f"{name}.c")
+                       for name in ("provider", "planner", "queue_check", "test_checked_queue")),
+                     "-o", str(exe)],
+                    check=True,
+                )
+                result = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
+                self.assertEqual(result.stdout.strip(), "frozen queue checks passed")
+
     @unittest.skipUnless(EE.exists(), "local EE compiler unavailable")
     def test_ee_no_heap_or_unresolved_helpers(self):
         flags = ["-std=c11", "-O2", "-G0", "-mabi=eabi", "-mlong32", "-mgp64", "-march=r5900",
@@ -70,7 +92,7 @@ class ProviderTests(unittest.TestCase):
                  "-fno-tree-loop-distribute-patterns", "-Wall", "-Wextra", "-Werror"]
         with tempfile.TemporaryDirectory(prefix="streaming-provider-ee-") as temp:
             objects = []
-            for name in ("provider", "planner"):
+            for name in ("provider", "planner", "queue_check"):
                 obj = Path(temp) / (name + ".o")
                 subprocess.run([str(EE), *flags,
                                 "-c", str(SOURCE / (name + ".c")), "-o", str(obj)],
@@ -82,6 +104,9 @@ class ProviderTests(unittest.TestCase):
                            check=True, capture_output=True, text=True)
             nm = EE.with_name("mips64r5900el-ps2-elf-nm")
             result = subprocess.run([str(nm), "-u", str(combined)], check=True, capture_output=True, text=True)
+            self.assertEqual(result.stdout.strip(), "")
+            result = subprocess.run([str(nm), "-u", str(objects[-1])],
+                                    check=True, capture_output=True, text=True)
             self.assertEqual(result.stdout.strip(), "")
             dump = subprocess.run([str(EE.with_name("mips64r5900el-ps2-elf-objdump")), "-d", str(objects[0])],
                                   check=True, capture_output=True, text=True).stdout

@@ -168,6 +168,26 @@ do not replay the prefix or infer rollback. An unknown or failed batch or
 failed return verification remains a sticky fault and cannot use this
 reconciliation path. None of these outcomes authorizes resource release.
 
+### Optional frozen queue veto
+
+Link `queue_check.c` to use `su_queue_admit_plan` as the synchronous whole-plan
+callback on every checked submission route. Check only the actual complete,
+nonempty selection. Borrow the plan and proof for that call only. The caller
+attests true category and record/link provenance for exactly 320 disjoint slot
+IDs across free, pending and zero or one worker slot. Use a nonreused frozen
+epoch for this exact provider lifetime, iteration, plan and reserve window;
+revoke it if that evidence expires.
+
+The bound assumes one disjoint pass: each map strip consumes distinct selected
+cells, with at most one map slot and one texture request per desired cell.
+Supply additional upper bounds for evictions, other producers, churn and
+deferred work, with no credit for recycling. Zero reserves must be proved.
+Unknown evidence never admits, and a bound above free slots does not prove a
+shortage. A keep refresh cannot replace the selected plan or clear a veto.
+Keep external authority and separate fresh tile checks. This helper does not
+reserve or issue slots, reconcile work, budget memory, protect in-flight work
+or authorize release. No native path enables it.
+
 Still required for live integration:
 
 1. Verified map/descriptor adapters, actor generation and position snapshots,
