@@ -148,6 +148,12 @@ loads or readiness loss if continuity is independently known. Pass zero
 on explicit disable, cancellation, or loss of authority, even if a barrier
 also sets `desired_active=0`. Report team death and P1 transition normally.
 
+For an opted-in controller, `p1_transition` withdraws an ACTIVE P2 view even
+while activation is requested and gameplay remains ready. Clearing the flag
+does not cancel retirement: wait for a newer completed render, settled
+inventory, exact final frees and owner acknowledgment. A persistent exit
+blocks replacement, and exit grants no vitals carry.
+
 The first authorized barrier can arrive during an earlier readiness-only
 withdrawal, before deletion starts. This requires continuous observation of
 the same live actors and generation, with no intervening disable, unauthorized

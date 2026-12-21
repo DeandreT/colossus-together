@@ -350,7 +350,7 @@ static NLResult pump(NLController *d, NLTravelState *travel, uint32_t episode) {
                (d->bridge->canonical_object & 0x1fffffffu);
     /* Do not replace ctx canonical/epoch/readiness while the old P2 drains. */
     if (c->phase == NL_ACTIVE) {
-        if (!stop && !d->fault && !d->retiring) return NL_OK;
+        if (!stop && !travel_exit && !d->fault && !d->retiring) return NL_OK;
         d->retiring = 1;
         if (!d->withdrawn) return withdraw(d);
         if (s->completed_render <= d->withdrawn_render) return NL_OK;

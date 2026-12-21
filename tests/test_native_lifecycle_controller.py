@@ -82,6 +82,7 @@ class NativeControllerTests(unittest.TestCase):
             "travel-revoke-with-pending-child",
             "travel-blocked",
             "travel-death-or-exit",
+            "travel-active-exit",
             "travel-failed-inventory",
         ):
             with self.subTest(scenario=scenario):
